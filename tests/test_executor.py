@@ -494,6 +494,94 @@ class TestCheckers(Verdicts):
         self.assertIn("absEpsilon", response["error"])
 
 
+CALIBRATE_RUNS = 5          # CALIBRATION_RUNS default
+# The first line each toolchain's version command prints, as pinned in the image.
+TOOLCHAIN_VERSIONS = {"python": "Python 3.12.", "cpp": "g++-13 (Ubuntu 13.", "c": "gcc-13 (Ubuntu 13.",
+                      "java": 'openjdk version "21.', "go": "compile version go1.24.13",
+                      "javascript": "v22.23.5", "rust": "rustc 1.100.0"}
+# Each language's memory baseline (an empty program's footprint is confirmed under it);
+# C, C++ and Rust have none, but a static binary still touches a few pages.
+MEMORY_BASELINES = {"python": 16, "cpp": 2, "java": 192, "c": 2, "go": 8, "javascript": 128, "rust": 2}
+NICE_TIME_LIMITS = (500, 1000, 1500, 2000, 3000, 5000, 8000, 10000, 15000, 20000, 30000)
+
+
+def calibrate(language, user_code, driver, **kw):
+    return job(language, user_code, driver, task="CALIBRATE", **kw)
+
+
+class TestCalibrate(Verdicts):
+    def recommendation(self, response):
+        calibration = self.verdict(response, "ACC")["calibration"]
+        for case in calibration["testcases"]:
+            self.assertTrue(case["verified"], case)
+            self.assertEqual(len(case["samples"]), CALIBRATE_RUNS, case)
+        return calibration["recommendation"]
+
+    def test_every_language_recommends_limits_and_names_its_toolchain(self):
+        for language, (driver, solutions) in MATRIX.items():
+            with self.subTest(language=language):
+                response = executor.run_job(**calibrate(language, solutions["ACC"], driver))
+                rec = self.recommendation(response)
+                self.assertGreaterEqual(rec["time_limit_ms"], 500, rec)      # the time floor
+                self.assertGreaterEqual(rec["memory_limit_mb"], 64, rec)     # the memory floor
+                self.assertGreaterEqual(rec["time_limit_ms"], 3 * rec["reference_cpu_ms"], rec)
+                self.assertGreaterEqual(rec["memory_limit_mb"], 2 * rec["reference_memory_mb"], rec)
+                self.assertIn(rec["time_limit_ms"], NICE_TIME_LIMITS, rec)
+                self.assertLessEqual(rec["reference_memory_mb"], MEMORY_BASELINES[language], rec)
+                self.assertIsNone(rec["gap_verified"], rec)
+                version = response["report"]["calibration"]["environment"]["runtime_version"]
+                self.assertTrue(version.startswith(TOOLCHAIN_VERSIONS[language]), version)
+
+    def test_slow_and_hog_code_pass_the_gap_checks(self):
+        rec = self.recommendation(executor.run_job(**calibrate(
+            "python", MATRIX["python"][1]["ACC"], F_DRIVER, slow_code=MATRIX["python"][1]["TLE"],
+            hog_code=MATRIX["python"][1]["MLE-cgroup"])))
+        self.assertEqual(rec["gap_verified"], "both", rec)
+        self.assertTrue(rec["time_gap_ok"], rec)
+        self.assertTrue(rec["memory_gap_ok"], rec)
+        self.assertGreaterEqual(rec["slow_code_cpu_ms"], 2 * rec["time_limit_ms"], rec)
+        self.assertGreaterEqual(rec["hog_code_memory_mb"], 2 * rec["memory_limit_mb"], rec)
+        self.assertEqual(rec["notes"], [])
+
+    def test_slow_and_hog_code_no_worse_than_the_reference_fail_the_gap_checks(self):
+        acc = MATRIX["python"][1]["ACC"]
+        rec = self.recommendation(executor.run_job(**calibrate("python", acc, F_DRIVER,
+                                                               slow_code=acc, hog_code=acc)))
+        self.assertEqual(rec["gap_verified"], "both", rec)
+        self.assertFalse(rec["time_gap_ok"], rec)
+        self.assertFalse(rec["memory_gap_ok"], rec)
+        self.assertTrue(any(n.startswith("Time gap too small") for n in rec["notes"]), rec)
+        self.assertTrue(any(n.startswith("Memory gap too small") for n in rec["notes"]), rec)
+
+    def test_slow_code_that_does_not_compile_fails_its_gap_check(self):
+        rec = self.recommendation(executor.run_job(**calibrate(
+            "cpp", MATRIX["cpp"][1]["ACC"], CPP_DRIVER, slow_code=MATRIX["cpp"][1]["CE"])))
+        self.assertEqual(rec["gap_verified"], "runtime", rec)
+        self.assertFalse(rec["time_gap_ok"], rec)
+        self.assertTrue(any(n.startswith("slowCode failed to compile") for n in rec["notes"]), rec)
+        self.assertIn("No hogCode supplied — memory limit not gap-verified.", rec["notes"])
+
+    def test_a_failing_reference_is_the_verdict_and_recommends_nothing(self):
+        cases = [CASES[0], {"input": "1 1", "expectedOutput": "3"}]
+        report = self.verdict(executor.run_job(**calibrate("python", ADD, ADD_DRIVER, test_cases=cases)), "WA")
+        self.assertNotIn("recommendation", report["calibration"])
+        self.assertEqual(report["failed_testcase"]["index"], 1)
+        self.assertEqual(report["total_correct"], 1)
+        report = self.verdict(executor.run_job(**calibrate("cpp", MATRIX["cpp"][1]["RE"], CPP_DRIVER)), "RE")
+        self.assertNotIn("recommendation", report["calibration"])
+
+    def test_repeated_calibration_measures_the_same_reference_cpu_time(self):
+        # About a second of CPU. gVisor counts CPU in 10 ms ticks and, on the dev box,
+        # one run of this loop reads anywhere from 750 to 1350 ms; the minimum of five
+        # (the reference) spread 14% over eight calibrations, hence ticket 14's 15%.
+        solution = ("int f() { volatile unsigned long s = 0;"
+                    " for (unsigned long i = 0; i < 3000000000UL; i++) s += i; return s ? 42 : 0; }\n")
+        a, b = (self.recommendation(executor.run_job(**calibrate("cpp", solution, CPP_DRIVER)))["reference_cpu_ms"]
+                for _ in range(2))
+        self.assertGreater(min(a, b), 500, (a, b))
+        self.assertLessEqual(abs(a - b), max(a, b) * 0.15, (a, b))
+
+
 class TestWorkerFailures(unittest.TestCase):
     def assertWorkerFailure(self, response):
         self.assertEqual(response["status"], "FAILED", response)

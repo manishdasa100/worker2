@@ -48,7 +48,8 @@ sandbox.py     nsjail wrapper; run + compile profiles; CPU-ms TLE, cgroup metric
 cgroups.py     per-jail cgroups on runsc's v1 cgroupfs
 languages/     declarative handlers (write_files / compile_commands / run_command)
 sandbox/       run.cfg + compile.cfg (jail profiles), run.kafel + compile.kafel (seccomp), the jails' passwd + group
-tools/         profile_syscalls.py: strace the toolchains to re-check the seccomp policies
+tools/         profile_syscalls.py: strace the toolchains to re-check the seccomp policies;
+               measure_rlimit_as.py: bisect the run phase's address-space limit per language
 ```
 
 Separation of concerns is the structural change from worker1: transport,
@@ -86,7 +87,9 @@ are bounded by the compile jail's cgroup too.
 `clone3` returns `ENOSYS`, so glibc falls back to `clone`, whose flags seccomp
 can check: namespace flags are refused in both phases. After a base-image,
 toolchain or gVisor upgrade, re-run `tools/profile_syscalls.py` and review the
-syscalls it lists as not named by a policy.
+syscalls it lists as not named by a policy. Re-run `tools/measure_rlimit_as.py`
+too, and before raising a memory limit: `rlimit_as` in `run.cfg` must stay above
+the largest value it prints.
 
 ### Redis credentials
 

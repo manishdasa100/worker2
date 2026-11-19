@@ -23,7 +23,7 @@ class JavaLanguage(BaseLanguage):
     run_toolchain = TOOLCHAIN
     # JIT-compiled: ~2x the C++ budget absorbs JVM startup (~100-250ms) + warmup.
     # An empty main peaks at ~180 MB under gVisor (measured, ticket 07; flags
-    # barely move it), so start from judgebox's 192. Confirmed by CALIBRATE (ticket 16).
+    # barely move it), so judgebox's 192. CALIBRATE confirmed it: 174 MB above an empty jail (ticket 16).
     time_multiplier = 2.0
     memory_baseline_mb = 192
     oom_error_markers = ("java.lang.OutOfMemoryError",)   # heap death below cgroup limit, exit 1

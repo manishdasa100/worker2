@@ -19,7 +19,7 @@ class JavaScriptLanguage(BaseLanguage):
     run_toolchain = TOOLCHAIN
     # JIT-compiled: judgebox's x2. An empty program peaks at ~117 MB under gVisor
     # (~108 MB above an empty jail; measured, ticket 12), which judgebox's 64 doesn't
-    # cover. Confirmed by CALIBRATE (ticket 16).
+    # cover. CALIBRATE confirmed it: 109 MB above an empty jail (ticket 16).
     time_multiplier = 2.0
     memory_baseline_mb = 128
     # V8's own "FATAL ERROR: ... JavaScript heap out of memory". With the heap as large
