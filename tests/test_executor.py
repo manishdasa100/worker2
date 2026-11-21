@@ -524,24 +524,37 @@ class TestCalibrate(Verdicts):
                 rec = self.recommendation(response)
                 self.assertGreaterEqual(rec["time_limit_ms"], 500, rec)      # the time floor
                 self.assertGreaterEqual(rec["memory_limit_mb"], 64, rec)     # the memory floor
-                self.assertGreaterEqual(rec["time_limit_ms"], 3 * rec["reference_cpu_ms"], rec)
-                self.assertGreaterEqual(rec["memory_limit_mb"], 2 * rec["reference_memory_mb"], rec)
+                # The recommendation is a budget: the reference's own share, in C++ terms.
+                self.assertGreaterEqual(rec["time_limit_ms"] * rec["time_multiplier"],
+                                        3 * rec["reference_cpu_ms"], rec)
+                self.assertGreaterEqual(rec["memory_limit_mb"],
+                                        2 * (rec["reference_memory_mb"] - rec["memory_baseline_mb"]), rec)
                 self.assertIn(rec["time_limit_ms"], NICE_TIME_LIMITS, rec)
                 self.assertLessEqual(rec["reference_memory_mb"], MEMORY_BASELINES[language], rec)
                 self.assertIsNone(rec["gap_verified"], rec)
                 version = response["report"]["calibration"]["environment"]["runtime_version"]
                 self.assertTrue(version.startswith(TOOLCHAIN_VERSIONS[language]), version)
+                # A problem stored with that budget judges its own reference Accepted.
+                self.verdict(executor.run_job(**job(language, solutions["ACC"], driver,
+                                                    time_limit=rec["time_limit_ms"],
+                                                    memory_limit=rec["memory_limit_mb"])), "ACC")
 
     def test_slow_and_hog_code_pass_the_gap_checks(self):
-        rec = self.recommendation(executor.run_job(**calibrate(
-            "python", MATRIX["python"][1]["ACC"], F_DRIVER, slow_code=MATRIX["python"][1]["TLE"],
-            hog_code=MATRIX["python"][1]["MLE-cgroup"])))
-        self.assertEqual(rec["gap_verified"], "both", rec)
-        self.assertTrue(rec["time_gap_ok"], rec)
-        self.assertTrue(rec["memory_gap_ok"], rec)
-        self.assertGreaterEqual(rec["slow_code_cpu_ms"], 2 * rec["time_limit_ms"], rec)
-        self.assertGreaterEqual(rec["hog_code_memory_mb"], 2 * rec["memory_limit_mb"], rec)
-        self.assertEqual(rec["notes"], [])
+        # Python, and the two languages whose runtime baselines dwarf a small budget.
+        for language in ("python", "java", "javascript"):
+            driver, solutions = MATRIX[language]
+            with self.subTest(language=language):
+                rec = self.recommendation(executor.run_job(**calibrate(
+                    language, solutions["ACC"], driver, slow_code=solutions["TLE"],
+                    hog_code=solutions["MLE-cgroup"])))
+                self.assertEqual(rec["gap_verified"], "both", rec)
+                self.assertTrue(rec["time_gap_ok"], rec)
+                self.assertTrue(rec["memory_gap_ok"], rec)
+                self.assertGreaterEqual(rec["slow_code_cpu_ms"],
+                                        2 * rec["time_limit_ms"] * rec["time_multiplier"], rec)
+                self.assertGreaterEqual(rec["hog_code_memory_mb"] - rec["memory_baseline_mb"],
+                                        2 * rec["memory_limit_mb"], rec)
+                self.assertEqual(rec["notes"], [])
 
     def test_slow_and_hog_code_no_worse_than_the_reference_fail_the_gap_checks(self):
         acc = MATRIX["python"][1]["ACC"]
