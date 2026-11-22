@@ -188,8 +188,8 @@ class TestVerdictMatrix(Verdicts):
                         self.assertTrue(report["compile_error"])
                     elif case == "ACC":
                         self.assertIsNone(report["failed_testcase"])
-                    else:
-                        self.assertTrue(report["failed_testcase"]["reason"])
+                    else:   # a plain mismatch has no reason, everything else does
+                        self.assertEqual(bool(report["failed_testcase"]["reason"]), case != "WA")
                         self.assertIsInstance(report["failed_testcase"]["cpu_ms"], int)
 
 
@@ -368,7 +368,7 @@ class TestPythonVerdicts(Verdicts):
         self.assertEqual([t["status"] for t in report["test_results"]], ["PASSED", "FAILED"])
         self.assertEqual(report["test_results"][1]["actual_output"], "2\n")   # as the driver wrote it
         self.assertIsNone(report["test_results"][0]["reason"])
-        self.assertTrue(report["test_results"][1]["reason"])
+        self.assertIsNone(report["test_results"][1]["reason"])
         for outcome in report["test_results"]:
             self.assertIsInstance(outcome["cpu_ms"], int)
 
@@ -483,6 +483,8 @@ class TestCheckers(Verdicts):
     def test_without_a_checker_the_answer_must_match_line_by_line(self):
         self.check("1 2  \n", "1 2", "ACC")                 # trailing spaces are ignored
         self.check("  1 2", "1 2", "WA")                    # leading spaces count
+        self.check("1 2", "  1 2", "WA")
+        self.check("  1 2\n3", "  1 2\n3", "ACC")         # so an indented first line can match
         self.check("1  2", "1 2", "WA")
         self.check("0.30000000000000004", "0.3", "WA")
         self.check("1\n  2 \n\n\n", "1\n  2", "ACC")       # so are trailing blank lines
@@ -585,7 +587,7 @@ class TestAnswerFile(Verdicts):
                 self.assertEqual((outcome["actual_output"], outcome["std_output"]), ("42\n", "41\n"))
                 # Printing the expected output doesn't make a wrong answer right.
                 outcome = self.outcome(language, answer_driver(language, ANSWER_42), want="WA", expected="41")
-                self.assertEqual(outcome["reason"], "answer line differs from the expected output")
+                self.assertIsNone(outcome["reason"])           # a plain mismatch has no reason
 
     def test_a_clean_exit_without_an_answer_is_wrong_answer(self):
         exits = {"python": ("import sys\ndef f():\n    print(42)\n    sys.exit(0)\n", F_DRIVER),

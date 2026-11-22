@@ -88,7 +88,7 @@ class Calibrator:
         entries = []
         for i, test_case in enumerate(test_cases):
             input_data = test_case.get("input", "")
-            expected = test_case.get("expectedOutput", "").strip()
+            expected = test_case.get("expectedOutput", "").rstrip()
             entry = {"index": i, "verified": False, "samples": []}
             entries.append(entry)
             logger.info("[%s] Calibrating %s test case %d/%d (%d runs)",

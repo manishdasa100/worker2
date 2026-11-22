@@ -19,7 +19,7 @@ before, apart from the additive fields and the `worker_type` rename below.
   per test case, 48 MiB of input plus expected output) or with an unknown
   checker is published `FAILED` with an `error` naming the cap; nothing is clamped.
 - **Test outcomes** (in `test_results` / `failed_testcase`): each carries
-  `cpu_ms`, and each that didn't pass a `reason` (`exit code 1`,
+  `cpu_ms`, and each that failed on an error or a limit a `reason` (`exit code 1`,
   `signal SIGSEGV`, `forbidden syscall`, `cpu time limit exceeded`,
   `no answer written`, `answer limit exceeded`, ...). `actual_output` is the
   answer as written, possibly several lines; `std_output` is everything printed.

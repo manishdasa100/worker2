@@ -135,7 +135,7 @@ class TestPublishing(ConsumerCase):
         self.assertTrue(self.r.exists(self.config.redis.heartbeat_key))
 
     async def test_the_checker_reaches_the_executor_and_per_test_fields_reach_the_backend(self):
-        outcome = {"index": 0, "status": "FAILED", "cpu_ms": 7, "reason": "answer line differs"}
+        outcome = {"index": 0, "status": "FAILED", "cpu_ms": 7, "reason": "exit code 1"}
         self.stubs[0].reply = lambda job: {"status": "COMPLETED", "report": {
             "execution_id": job["job_id"], "status_code": "WA", "failed_testcase": outcome}}
         checker = {"mode": "float", "absEpsilon": 0.001}

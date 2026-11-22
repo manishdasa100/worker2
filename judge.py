@@ -256,7 +256,7 @@ class Judge:
         results = []
         for i, test_case in enumerate(test_cases):
             input_data = test_case.get("input", "")
-            expected_output = test_case.get("expectedOutput", "").strip()
+            expected_output = test_case.get("expectedOutput", "").rstrip()
             sr = await self.sandbox.run(command=command, code_dir=code_dir, toolchain=toolchain, stdin_data=input_data,
                                         time_limit_ms=time_limit_ms, memory_limit=memory_limit)
             tc = self._evaluate_test_case(i, sr, input_data, expected_output, oom_markers, checker)
@@ -323,13 +323,10 @@ class Judge:
 
         answer = sandbox_result.answer
         # No expected output (RUN_CODE without one) passes whatever was written.
-        if not expected_output or answer_matches(answer, expected_output, checker):
-            status, reason = TestStatus.PASSED, None
-        else:
-            status, reason = TestStatus.FAILED, "answer line differs from the expected output"
-
-        return TestCaseResult(index, status, input_data, expected_output, actual_output=answer,
-                              std_output=partial_stdout, reason=reason, **measured)
+        # A plain mismatch is Wrong Answer with no reason: reasons are for errors and limits.
+        passed = not expected_output or answer_matches(answer, expected_output, checker)
+        return TestCaseResult(index, TestStatus.PASSED if passed else TestStatus.FAILED, input_data,
+                              expected_output, actual_output=answer, std_output=partial_stdout, **measured)
 
     def _resolve_status(self, tc: TestCaseResult):
         if tc.status == TestStatus.ERROR:

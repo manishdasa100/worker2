@@ -90,7 +90,7 @@ class TestCaseResult:
     runtime_ms: int = 0
     memory_mb: int = 0
     error_message: Optional[str] = None
-    reason: Optional[str] = None           # Why it didn't pass: "exit code 1", "signal SIGSEGV", ...
+    reason: Optional[str] = None           # Error or limit that failed it: "exit code 1", ...; None for a plain mismatch
     cpu_ms: int = 0
 
 
