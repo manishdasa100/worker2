@@ -11,9 +11,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.executor_harness import ExecutorContainer
 
+# Every driver writes its answer to the answer file after the user code returns
+# (docs/driver-contract.md); anything printed is debug output.
+PY_ANSWER = "with open('/stats/answer.txt', 'w') as out:\n    out.write(f'{r}\\n')\n"
 ADD = "def add(a,b):\n    return a+b\n"
-ADD_DRIVER = "from solution import add\na,b=map(int,input().split())\nprint(add(a,b))\n"
-F_DRIVER = "from solution import f\nprint(f())\n"
+ADD_DRIVER = "from solution import add\na,b=map(int,input().split())\nr = add(a,b)\n" + PY_ANSWER
+F_DRIVER = "from solution import f\nr = f()\n" + PY_ANSWER
 CASES = [{"input": "3 4", "expectedOutput": "7"}, {"input": "10 -2", "expectedOutput": "8"}]
 # Today's report shape: the backend parses exactly these fields.
 REPORT_FIELDS = {"execution_id", "language", "task", "status_code", "status_msg", "total_testcases",
@@ -47,14 +50,20 @@ def python_job(user_code, driver_code=F_DRIVER, **kw):
     return job("python", user_code, driver_code, **kw)
 
 
-CPP_DRIVER = '#include <iostream>\n#include "solution.cpp"\nint main(){ std::cout << f() << std::endl; }\n'
-JAVA_DRIVER = "public class Main { public static void main(String[] a){ System.out.println(Solution.f()); } }\n"
-
-
-C_DRIVER = '#include <stdio.h>\n#include "solution.c"\nint main(void) { printf("%d\\n", f()); return 0; }\n'
-GO_DRIVER = 'package main\n\nimport "fmt"\n\nfunc main() { fmt.Println(f()) }\n'
-JS_DRIVER = "const { f } = require('./solution');\nconsole.log(f());\n"
-RUST_DRIVER = 'mod solution;\n\nfn main() {\n    println!("{}", solution::f());\n}\n'
+CPP_DRIVER = ('#include <fstream>\n#include "solution.cpp"\nint main() { auto r = f();'
+              ' std::ofstream out("/stats/answer.txt"); out << r << \'\\n\'; out.close(); return out.fail(); }\n')
+JAVA_WRITE = 'java.nio.file.Files.writeString(java.nio.file.Path.of("/stats/answer.txt"), r + "\\n");'
+JAVA_DRIVER = ("public class Main { public static void main(String[] a) throws Exception { int r = Solution.f(); "
+               + JAVA_WRITE + " } }\n")
+C_DRIVER = ('#include <stdio.h>\n#include "solution.c"\nint main(void) { int r = f();'
+            ' FILE *out = fopen("/stats/answer.txt", "w"); if (!out) return 1;'
+            ' fprintf(out, "%d\\n", r); return fclose(out) != 0; }\n')
+GO_DRIVER = ('package main\n\nimport (\n\t"fmt"\n\t"os"\n)\n\nfunc main() {\n\tr := f()\n'
+             '\tif os.WriteFile("/stats/answer.txt", []byte(fmt.Sprintln(r)), 0o644) != nil {\n\t\tos.Exit(1)\n\t}\n}\n')
+JS_DRIVER = ("const fs = require('fs');\nconst { f } = require('./solution');\n"
+             "const r = f();\nfs.writeFileSync('/stats/answer.txt', `${r}\\n`);\n")
+RUST_DRIVER = ('mod solution;\n\nfn main() {\n    let r = solution::f();\n'
+               '    std::fs::write("/stats/answer.txt", format!("{}\\n", r)).expect("write the answer");\n}\n')
 
 
 def java_solution(body):
@@ -230,15 +239,15 @@ class TestJava(Verdicts):
 
     def test_cpu_time_of_a_single_threaded_workload_is_not_inflated(self):
         # Allocation-heavy, so a parallel collector would burn CPU on other cores.
-        # The driver prints the JVM's uptime (its wall time) before the answer.
+        # The driver prints the JVM's uptime (its wall time) as debug output.
         solution = java_solution(
             "long end = System.nanoTime() + 1_500_000_000L, s = 0;"
             " while (System.nanoTime() < end) { java.util.List<Integer> l = new java.util.ArrayList<>();"
             " for (int i = 0; i < 10000; i++) l.add(i); s += l.size(); }"
             " return s > 0 ? 42 : 0;")
-        driver = ("public class Main { public static void main(String[] a) { int r = Solution.f();"
+        driver = ("public class Main { public static void main(String[] a) throws Exception { int r = Solution.f();"
                   " System.out.println(\"uptime_ms \" + java.lang.management.ManagementFactory"
-                  ".getRuntimeMXBean().getUptime()); System.out.println(r); } }\n")
+                  ".getRuntimeMXBean().getUptime()); " + JAVA_WRITE + " } }\n")
         report = self.verdict(executor.run_job(**job("java", solution, driver, task="RUN_CODE",
                                                      time_limit=5000, memory_limit=128)), "ACC")
         uptime_ms = int(report["test_results"][0]["std_output"].split()[-1])
@@ -357,7 +366,7 @@ class TestPythonVerdicts(Verdicts):
         report = self.verdict(executor.run_job(**python_job(ADD, ADD_DRIVER, task="RUN_CODE",
                                                             test_cases=cases)), "WA")
         self.assertEqual([t["status"] for t in report["test_results"]], ["PASSED", "FAILED"])
-        self.assertEqual(report["test_results"][1]["actual_output"], "2")
+        self.assertEqual(report["test_results"][1]["actual_output"], "2\n")   # as the driver wrote it
         self.assertIsNone(report["test_results"][0]["reason"])
         self.assertTrue(report["test_results"][1]["reason"])
         for outcome in report["test_results"]:
@@ -448,50 +457,189 @@ class TestPythonVerdicts(Verdicts):
             "import sys\ndef f():\n    while True: sys.stderr.write('e' * 65536)\n")), "OLE")
 
 
-ANSWER_DRIVER = "import sys\nprint(sys.stdin.read())\n"   # the input is the answer line
+# Drivers whose answer is their input, with debug output printed around it.
+ECHO_DRIVERS = {
+    "python": ("import sys\nprint(41)\ndata = sys.stdin.buffer.read()\n"
+               "with open('/stats/answer.txt', 'wb') as out:\n    out.write(data)\nprint(41)\n"),
+    "c": ("#include <stdio.h>\nint main(void) {\n  static char buf[1 << 16];\n  size_t n;\n  printf(\"41\\n\");\n"
+          "  FILE *out = fopen(\"/stats/answer.txt\", \"wb\");\n  if (!out) return 1;\n"
+          "  while ((n = fread(buf, 1, sizeof buf, stdin)) > 0) fwrite(buf, 1, n, out);\n"
+          "  if (fclose(out) != 0) return 1;\n  printf(\"41\\n\");\n  return 0;\n}\n"),
+}
+
+
+def echo(language, answer, expected, checker=None, task="SUBMIT_CODE"):
+    extra = {} if checker is None else {"checker": checker}
+    return executor.run_job(**job(language, "", ECHO_DRIVERS[language], task=task, test_cases=[
+        {"input": answer, "expectedOutput": expected}], **extra))
 
 
 class TestCheckers(Verdicts):
-    def judge(self, answer, expected, checker=None):
-        extra = {} if checker is None else {"checker": checker}
-        return executor.run_job(**python_job("", ANSWER_DRIVER, test_cases=[
-            {"input": answer, "expectedOutput": expected}], **extra))
+    def check(self, answer, expected, want, checker=None):
+        for language in ECHO_DRIVERS:
+            with self.subTest(language=language, answer=answer, expected=expected, checker=checker):
+                self.verdict(echo(language, answer, expected, checker), want)
 
-    def test_without_a_checker_the_answer_line_must_match_exactly(self):
-        self.verdict(self.judge("  1 2  \n", "1 2"), "ACC")    # the answer line is stripped
-        self.verdict(self.judge("1  2", "1 2"), "WA")
-        self.verdict(self.judge("0.30000000000000004", "0.3"), "WA")
+    def test_without_a_checker_the_answer_must_match_line_by_line(self):
+        self.check("1 2  \n", "1 2", "ACC")                 # trailing spaces are ignored
+        self.check("  1 2", "1 2", "WA")                    # leading spaces count
+        self.check("1  2", "1 2", "WA")
+        self.check("0.30000000000000004", "0.3", "WA")
+        self.check("1\n  2 \n\n\n", "1\n  2", "ACC")       # so are trailing blank lines
+        self.check("1\n\n2", "1\n2", "WA")                  # a blank line in the middle counts
+        self.check("1\n2", "1\n 2", "WA")
+        self.check("1 2", "1\n2", "WA")
 
     def test_exact_mode_is_the_default(self):
-        self.verdict(self.judge("1  2", "1 2", {"mode": "exact"}), "WA")
+        self.check("1  2", "1 2", "WA", {"mode": "exact"})
+        self.check("1\n2\n", "1\n2", "ACC", {"mode": "exact"})
 
-    def test_tokens_ignores_whitespace_between_tokens(self):
-        self.verdict(self.judge("1 \t 2", "1 2", {"mode": "tokens"}), "ACC")
-        self.verdict(self.judge("1 2 3", "1 2", {"mode": "tokens"}), "WA")
+    def test_line_endings_do_not_matter_in_any_mode(self):
+        for checker in (None, {"mode": "tokens"}, {"mode": "float"}):
+            self.check("1\r\n2\r\n", "1\n2", "ACC", checker)
+            self.check("1\n2\n", "1\r\n2", "ACC", checker)    # an expected output saved on Windows
+            self.check("1\r2", "1\n2", "ACC", checker)
+        self.check("1\r\n\r\n2", "1\n2", "WA")
+
+    def test_the_answer_is_reported_as_written_and_everything_printed_as_debug_output(self):
+        for language in ECHO_DRIVERS:
+            with self.subTest(language=language):
+                report = self.verdict(echo(language, "1\r\n2\r\n", "1\n2", task="RUN_CODE"), "ACC")
+                outcome = report["test_results"][0]
+                self.assertEqual(outcome["actual_output"], "1\r\n2\r\n")
+                self.assertEqual(outcome["std_output"], "41\n41\n")
+
+    def test_tokens_ignores_whitespace_and_line_breaks_between_tokens(self):
+        self.check("1 \t 2", "1 2", "ACC", {"mode": "tokens"})
+        self.check("1 2\n3", "1\n2 3", "ACC", {"mode": "tokens"})
+        self.check("1 2 3", "1 2", "WA", {"mode": "tokens"})
+        self.check("1 2\n3", "1 3\n2", "WA", {"mode": "tokens"})
 
     def test_float_accepts_within_the_default_epsilon(self):
-        self.verdict(self.judge("0.30000000000000004", "0.3", {"mode": "float"}), "ACC")
-        self.verdict(self.judge("yes 1.0000001", "yes 1", {"mode": "float"}), "ACC")
+        self.check("0.30000000000000004", "0.3", "ACC", {"mode": "float"})
+        self.check("yes 1.0000001", "yes 1", "ACC", {"mode": "float"})
+        self.check("0.30000000000000004\n1", "0.3 1.0000001", "ACC", {"mode": "float"})
 
     def test_float_rejects_outside_the_epsilon(self):
-        self.verdict(self.judge("0.3001", "0.3", {"mode": "float"}), "WA")
-        self.verdict(self.judge("no 0.3", "yes 0.3", {"mode": "float"}), "WA")
-        self.verdict(self.judge("nan", "nan", {"mode": "float", "absEpsilon": 1}), "ACC")   # same token
-        self.verdict(self.judge("0.31", "0.3", {"mode": "float", "absEpsilon": 0.001, "relEpsilon": 0}), "WA")
+        self.check("0.3001", "0.3", "WA", {"mode": "float"})
+        self.check("no 0.3", "yes 0.3", "WA", {"mode": "float"})
+        self.check("nan", "nan", "ACC", {"mode": "float", "absEpsilon": 1})   # same token
+        self.check("0.31", "0.3", "WA", {"mode": "float", "absEpsilon": 0.001, "relEpsilon": 0})
+        self.check("0.3\n0.31", "0.3\n0.3", "WA", {"mode": "float"})
 
     def test_float_epsilons_widen_the_tolerance(self):
-        self.verdict(self.judge("0.31", "0.3", {"mode": "float", "absEpsilon": 0.02}), "ACC")
-        self.verdict(self.judge("1050", "1000", {"mode": "float", "relEpsilon": 0.1}), "ACC")
+        self.check("0.31", "0.3", "ACC", {"mode": "float", "absEpsilon": 0.02})
+        self.check("1050", "1000", "ACC", {"mode": "float", "relEpsilon": 0.1})
 
     def test_unknown_mode_is_a_worker_failure_naming_it(self):
-        response = self.judge("1", "1", {"mode": "lines"})
+        response = echo("python", "1", "1", {"mode": "lines"})
         self.assertEqual(response["status"], "FAILED", response)
         self.assertIn("lines", response["error"])
 
     def test_a_negative_epsilon_is_a_worker_failure(self):
-        response = self.judge("1", "1", {"mode": "float", "absEpsilon": -1})
+        response = echo("python", "1", "1", {"mode": "float", "absEpsilon": -1})
         self.assertEqual(response["status"], "FAILED", response)
         self.assertIn("absEpsilon", response["error"])
+
+
+ANSWER_CAP = 256 * 1024     # apart from OUTPUT_CAP
+
+
+def answer_driver(language, answer, then=None):
+    """
+    A driver (no user code) that prints 41, writes `answer` ({language: code}) to the
+    answer file, then runs `then` ({language: code}, optional).
+    """
+    if language == "python":
+        return (f"print(41)\nwith open('/stats/answer.txt', 'wb') as out:\n    out.write({answer['python']})\n"
+                f"{(then or {}).get('python', '')}\n")
+    return ("#include <stdio.h>\n#include <stdlib.h>\nint main(void) {\n  printf(\"41\\n\");\n"
+            "  FILE *out = fopen(\"/stats/answer.txt\", \"wb\");\n  if (!out) return 1;\n"
+            f"  {answer['c']}\n  if (fclose(out) != 0) return 1;\n  fflush(stdout);\n"
+            f"  {(then or {}).get('c', '')}\n  return 0;\n}}\n")
+
+
+PRINT_NEAR_CAP = {"python": f"print('y' * {OUTPUT_CAP - 100})",
+                  "c": f'for (int i = 0; i < {OUTPUT_CAP - 100}; i++) putchar(\'y\');'}
+ANSWER_42 = {"python": "b'42\\n'", "c": 'fputs("42\\n", out);'}
+INVALID_UTF8 = {"python": "b'4\\xff2\\n'", "c": 'fputs("4\\xff" "2\\n", out);'}
+
+
+def x_bytes(n):
+    return {"python": f"b'x' * {n}", "c": f"for (long i = 0; i < {n}; i++) fputc('x', out);"}
+
+
+class TestAnswerFile(Verdicts):
+    LANGUAGES = ("python", "c")
+
+    def outcome(self, language, driver, user_code="", want="ACC", expected="42", **kw):
+        report = self.verdict(executor.run_job(**job(language, user_code, driver, task="RUN_CODE",
+                                                     test_cases=[{"input": "", "expectedOutput": expected}],
+                                                     **kw)), want)
+        return report["test_results"][0]
+
+    def test_debug_output_never_changes_the_verdict(self):
+        for language in self.LANGUAGES:
+            with self.subTest(language=language):
+                outcome = self.outcome(language, answer_driver(language, ANSWER_42))
+                self.assertEqual((outcome["actual_output"], outcome["std_output"]), ("42\n", "41\n"))
+                # Printing the expected output doesn't make a wrong answer right.
+                outcome = self.outcome(language, answer_driver(language, ANSWER_42), want="WA", expected="41")
+                self.assertEqual(outcome["reason"], "answer line differs from the expected output")
+
+    def test_a_clean_exit_without_an_answer_is_wrong_answer(self):
+        exits = {"python": ("import sys\ndef f():\n    print(42)\n    sys.exit(0)\n", F_DRIVER),
+                 "c": ('#include <stdio.h>\n#include <stdlib.h>\nint f(void) { printf("42\\n"); exit(0); }\n',
+                       C_DRIVER)}
+        for language, (user_code, driver) in exits.items():
+            with self.subTest(language=language):
+                outcome = self.outcome(language, driver, user_code, want="WA")
+                self.assertEqual(outcome["reason"], "no answer written")
+                self.assertEqual((outcome["actual_output"], outcome["std_output"]), ("", "42\n"))
+                # A test case without an expected output still needs an answer.
+                outcome = self.outcome(language, driver, user_code, want="WA", expected="")
+                self.assertEqual(outcome["reason"], "no answer written")
+
+    def test_without_an_expected_output_any_answer_passes(self):
+        for language in self.LANGUAGES:
+            with self.subTest(language=language):
+                outcome = self.outcome(language, answer_driver(language, ANSWER_42), expected="")
+                self.assertEqual(outcome["actual_output"], "42\n")
+
+    def test_an_answer_over_its_cap_is_output_limit_exceeded(self):
+        for language in self.LANGUAGES:
+            with self.subTest(language=language):
+                outcome = self.outcome(language, answer_driver(language, x_bytes(ANSWER_CAP + 1)), want="OLE")
+                self.assertEqual(outcome["reason"], "answer limit exceeded")
+                # Printed output has its own cap: both full at once is still judged.
+                outcome = self.outcome(language, answer_driver(language, x_bytes(ANSWER_CAP), PRINT_NEAR_CAP), want="WA")
+                self.assertEqual(len(outcome["actual_output"]), ANSWER_CAP)
+                self.assertGreater(len(outcome["std_output"]), OUTPUT_CAP - 200)
+
+    def test_crashes_and_limits_come_before_the_answer(self):
+        then = {
+            ("RE", "exit code 3"): {"python": "raise SystemExit(3)", "c": "return 3;"},
+            ("TLE", "cpu time limit exceeded"): {"python": "while True: pass",
+                                                 "c": "for (volatile long i = 0;; i++);"},
+            ("RE", "signal SIGSEGV"): {"python": "import ctypes\nctypes.string_at(0)",
+                                       "c": "*(volatile int *)0 = 1;"},
+            ("MLE", "memory limit exceeded"): {"python": "x = ' ' * (200 << 20)",
+                                               "c": "{ volatile char *p = malloc(200 << 20);"
+                                                    " for (long i = 0; i < 200 << 20; i += 4096) p[i] = 1; }"},
+            ("OLE", "output limit exceeded"): {"python": "while True: print('x' * 65536)",
+                                               "c": 'for (;;) printf("%065536d\\n", 0);'},
+        }
+        for (want, reason), code in then.items():
+            for language in self.LANGUAGES:
+                with self.subTest(language=language, want=want):
+                    outcome = self.outcome(language, answer_driver(language, ANSWER_42, code), want=want)
+                    self.assertEqual(outcome["reason"], reason)
+
+    def test_invalid_utf8_in_the_answer_is_replaced(self):
+        for language in self.LANGUAGES:
+            with self.subTest(language=language):
+                outcome = self.outcome(language, answer_driver(language, INVALID_UTF8), want="WA")
+                self.assertEqual(outcome["actual_output"], "4�2\n")
 
 
 CALIBRATE_RUNS = 5          # CALIBRATION_RUNS default
@@ -583,12 +731,22 @@ class TestCalibrate(Verdicts):
         report = self.verdict(executor.run_job(**calibrate("cpp", MATRIX["cpp"][1]["RE"], CPP_DRIVER)), "RE")
         self.assertNotIn("recommendation", report["calibration"])
 
+    def test_a_driver_that_only_prints_its_answer_fails_the_reference(self):
+        printing = {"python": "from solution import f\nprint(f())\n",
+                    "c": '#include <stdio.h>\n#include "solution.c"\nint main(void) { printf("%d\\n", f()); }\n'}
+        for language, driver in printing.items():
+            with self.subTest(language=language):
+                report = self.verdict(executor.run_job(**calibrate(language, MATRIX[language][1]["ACC"], driver)), "WA")
+                self.assertEqual(report["failed_testcase"]["reason"], "no answer written")
+                self.assertNotIn("recommendation", report["calibration"])
+
     def test_repeated_calibration_measures_the_same_reference_cpu_time(self):
         # About a second of CPU. gVisor counts CPU in 10 ms ticks and, on the dev box,
-        # one run of this loop reads anywhere from 750 to 1350 ms; the minimum of five
+        # one run of 3e9 iterations read anywhere from 750 to 1350 ms; the minimum of five
         # (the reference) spread 14% over eight calibrations, hence ticket 14's 15%.
+        # By 2026-11-22 the same box ran 3e9 in ~550 ms, at the 500 ms floor, hence 6e9.
         solution = ("int f() { volatile unsigned long s = 0;"
-                    " for (unsigned long i = 0; i < 3000000000UL; i++) s += i; return s ? 42 : 0; }\n")
+                    " for (unsigned long i = 0; i < 6000000000UL; i++) s += i; return s ? 42 : 0; }\n")
         a, b = (self.recommendation(executor.run_job(**calibrate("cpp", solution, CPP_DRIVER)))["reference_cpu_ms"]
                 for _ in range(2))
         self.assertGreater(min(a, b), 500, (a, b))

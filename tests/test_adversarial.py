@@ -135,7 +135,7 @@ FORBIDDEN = [
 
 
 # The same checks in C, through raw syscall(2), plus filesystem escapes. A driver
-# that prints "check=outcome ..." (outcome "ok", the errno's name or a listing).
+# whose answer is "check=outcome ..." (outcome "ok", the errno's name or a listing).
 C_PROBE = r"""#define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -186,6 +186,7 @@ static void ls(const char* name, const char* path) {
 #define CLONE_NEWUSER_ 0x10000000L
 #define THREAD_FLAGS (0x100L | 0x800L | 0x10000L)
 int main(void) {
+  if (!freopen("/stats/answer.txt", "w", stdout)) return 1;   /* every printf is the answer */
   CHECK("thread", thread());
   CHECK("os_fork", spawned(fork()));
   CHECK("fork", spawned(syscall(57)));
@@ -383,7 +384,7 @@ PYTHON_RUN_FS = {**JAIL_FS, "root": "code,dev,etc,lib64,stats,tmp,usr", "usr": "
                  "write_code": "EROFS", "tmp_4gb_file": "EFBIG"}
 
 LS_DRIVER = r"""#include <dirent.h>
-#include <iostream>
+#include <fstream>
 #include <set>
 #include <string>
 std::string ls(const char* path) {
@@ -396,8 +397,8 @@ std::string ls(const char* path) {
   for (const auto& n : names) out += (out.empty() ? "" : ",") + n;
   return out;
 }
-int main() { std::cout << "root=" << ls("/") << " dev=" << ls("/dev") << " etc=" << ls("/etc")
-                       << " usr=" << ls("/usr") << " proc=" << ls("/proc") << std::endl; }
+int main() { std::ofstream("/stats/answer.txt") << "root=" << ls("/") << " dev=" << ls("/dev") << " etc=" << ls("/etc")
+                                             << " usr=" << ls("/usr") << " proc=" << ls("/proc") << '\n'; }
 """
 
 # Lists the workspace and /tmp, then leaves a file in /tmp for whoever runs next.
@@ -413,10 +414,10 @@ def ls(path):
 
 
 def run_code(job_kwargs):
-    """The answer line of each test case of a RUN_CODE job."""
+    """The answer of each test case of a RUN_CODE job, stripped."""
     response = executor.run_job(**job_kwargs)
     report = response["report"]
-    return [tc["actual_output"] for tc in report["test_results"]]
+    return [tc["actual_output"].strip() for tc in report["test_results"]]
 
 
 class TestRunPhaseFilesystem(Verdicts):

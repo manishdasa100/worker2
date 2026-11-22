@@ -66,22 +66,30 @@ CONTAINED = [
     ("default_action_denies_unlisted", "default_deny"),
 ]
 
-# A trivial solution and driver per language, printing 42.
+# A trivial solution and driver per language, writing the answer 42 to the
+# answer file (docs/driver-contract.md).
 SMOKE_PROGRAMS = {
     "python": ("def f():\n    return 42\n",
-               "from solution import f\nprint(f())\n"),
+               "from solution import f\nr = f()\nwith open('/stats/answer.txt', 'w') as out:\n    out.write(f'{r}\\n')\n"),
     "cpp": ("int f() { return 42; }\n",
-            '#include <iostream>\n#include "solution.cpp"\nint main(){ std::cout << f() << std::endl; }\n'),
+            '#include <fstream>\n#include "solution.cpp"\nint main() { auto r = f();'
+            ' std::ofstream out("/stats/answer.txt"); out << r << \'\\n\'; out.close(); return out.fail(); }\n'),
     "java": ("public class Solution { static int f() { return 42; } }\n",
-             "public class Main { public static void main(String[] a) { System.out.println(Solution.f()); } }\n"),
+             "public class Main { public static void main(String[] a) throws Exception { int r = Solution.f();"
+             ' java.nio.file.Files.writeString(java.nio.file.Path.of("/stats/answer.txt"), r + "\\n"); } }\n'),
     "c": ("int f(void) { return 42; }\n",
-          '#include <stdio.h>\n#include "solution.c"\nint main(void) { printf("%d\\n", f()); return 0; }\n'),
+          '#include <stdio.h>\n#include "solution.c"\nint main(void) { int r = f();'
+          ' FILE *out = fopen("/stats/answer.txt", "w"); if (!out) return 1;'
+          ' fprintf(out, "%d\\n", r); return fclose(out) != 0; }\n'),
     "go": ("package main\n\nfunc f() int { return 42 }\n",
-           'package main\n\nimport "fmt"\n\nfunc main() { fmt.Println(f()) }\n'),
+           'package main\n\nimport (\n\t"fmt"\n\t"os"\n)\n\nfunc main() {\n\tr := f()\n'
+           '\tif os.WriteFile("/stats/answer.txt", []byte(fmt.Sprintln(r)), 0o644) != nil {\n\t\tos.Exit(1)\n\t}\n}\n'),
     "javascript": ("function f() { return 42; }\nmodule.exports = { f };\n",
-                   "const { f } = require('./solution');\nconsole.log(f());\n"),
+                   "const fs = require('fs');\nconst { f } = require('./solution');\n"
+                   "const r = f();\nfs.writeFileSync('/stats/answer.txt', `${r}\\n`);\n"),
     "rust": ("pub fn f() -> i32 { 42 }\n",
-             'mod solution;\nfn main() { println!("{}", solution::f()); }\n'),
+             'mod solution;\nfn main() {\n    let r = solution::f();\n'
+             '    std::fs::write("/stats/answer.txt", format!("{}\\n", r)).expect("write the answer");\n}\n'),
 }
 
 

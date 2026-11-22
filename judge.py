@@ -56,13 +56,14 @@ def checker_error(checker) -> Optional[str]:
 
 def answer_matches(answer: str, expected: str, checker: Optional[dict]) -> bool:
     """
-    Compare the answer line with the expected output (both stripped) by the
-    checker's mode: exact, tokens (whitespace-separated), or float (tokens, numeric
-    ones within an absolute or relative epsilon of the expected value).
+    Compare the answer with the expected output by the checker's mode. exact: line
+    by line (see answer_lines); tokens: whitespace-separated, line breaks ignored;
+    float: tokens, numeric ones within an absolute or relative epsilon of the
+    expected value.
     """
     mode = (checker or {}).get("mode", "exact")
     if mode == "exact":
-        return answer == expected
+        return answer_lines(answer) == answer_lines(expected)
     got, want = answer.split(), expected.split()
     if len(got) != len(want):
         return False
@@ -71,6 +72,17 @@ def answer_matches(answer: str, expected: str, checker: Optional[dict]) -> bool:
     abs_eps, rel_eps = (DEFAULT_EPSILON if checker.get(k) is None else checker[k]
                         for k in ("absEpsilon", "relEpsilon"))
     return all(g == w or floats_close(g, w, abs_eps, rel_eps) for g, w in zip(got, want))
+
+
+def answer_lines(text: str) -> List[str]:
+    """
+    text's lines as exact compares them: \r\n and a lone \r read as \n, leading
+    spaces kept, trailing spaces and trailing blank lines dropped.
+    """
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
 
 
 def floats_close(got: str, want: str, abs_eps: float, rel_eps: float) -> bool:
@@ -301,23 +313,23 @@ class Judge:
                                   std_output=sandbox_result.stdout, stderr=stderr, error_message=error_msg,
                                   reason=reason, **measured)
 
-        stdout = sandbox_result.stdout
-        # Answer = last non-empty line; everything before it is debug output.
-        non_empty = [ln for ln in stdout.rstrip("\n").split("\n") if ln.strip()]
-        if not non_empty:
-            actual_output, std_output = "", ""
-        else:
-            actual_output = non_empty[-1].strip()
-            std_output = "\n".join(non_empty[:-1])
+        # Only now the answer (ADR-0005): everything printed is debug output.
+        if sandbox_result.answer is None:
+            return TestCaseResult(index, TestStatus.FAILED, input_data, expected_output,
+                                  std_output=partial_stdout, reason="no answer written", **measured)
+        if sandbox_result.answer_exceeded:
+            return TestCaseResult(index, TestStatus.OUTPUT_LIMIT, input_data, expected_output,
+                                  std_output=partial_stdout, reason="answer limit exceeded", **measured)
 
-        # No expected output (RUN_CODE without one) passes whatever was printed.
-        if not expected_output or answer_matches(actual_output, expected_output, checker):
+        answer = sandbox_result.answer
+        # No expected output (RUN_CODE without one) passes whatever was written.
+        if not expected_output or answer_matches(answer, expected_output, checker):
             status, reason = TestStatus.PASSED, None
         else:
             status, reason = TestStatus.FAILED, "answer line differs from the expected output"
 
-        return TestCaseResult(index, status, input_data, expected_output, actual_output=actual_output,
-                              std_output=std_output, reason=reason, **measured)
+        return TestCaseResult(index, status, input_data, expected_output, actual_output=answer,
+                              std_output=partial_stdout, reason=reason, **measured)
 
     def _resolve_status(self, tc: TestCaseResult):
         if tc.status == TestStatus.ERROR:

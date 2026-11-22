@@ -36,6 +36,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -48,9 +49,12 @@ from config import SandboxConfig
 
 logger = logging.getLogger(__name__)
 
-# Where a driver may append "driver_ns <int>", its own timing of the solution call.
+# A fresh folder per test case, where the driver writes the answer (ADR-0005) and
+# may append "driver_ns <int>", its own timing of the solution call.
 STATS_MOUNT = "/stats"
 STATS_FILENAME = "stats.txt"
+ANSWER_FILENAME = "answer.txt"
+ANSWER_LIMIT_BYTES = 256 * 1024   # apart from the printed-output cap
 
 JAIL_USER = 1000        # uid and gid inside every jail: "jail" in sandbox/passwd
 # ponytail: one cap for every language; per-language caps if a toolchain needs more.
@@ -118,6 +122,8 @@ class SandboxResult:
     wall_ms: int = 0
     driver_ms: Optional[int] = None
     cpu_ms: int = 0
+    answer: Optional[str] = None   # what the driver wrote to the answer file; None if it wrote none
+    answer_exceeded: bool = False  # the answer file passed ANSWER_LIMIT_BYTES
 
 
 class NsjailSandbox:
@@ -299,6 +305,10 @@ class NsjailSandbox:
             stderr = stderr_b.decode("utf-8", errors="replace")
             exit_code = process.returncode or 0
             driver_ms = self._read_driver_ms(stats_path)
+            answer_b = None
+            if measure and (f := self._open_jail_file(os.path.join(stats_dir, ANSWER_FILENAME))):
+                with f:
+                    answer_b = f.read(ANSWER_LIMIT_BYTES + 1)
             exits = list(_NSJAIL_EXIT.finditer(nsjail_log))
             setup_failed = not exits or _NSJAIL_LAUNCH_FAILED in nsjail_log
             # Signal never comes from exit_code (a program may exit 139 itself).
@@ -333,6 +343,8 @@ class NsjailSandbox:
                 wall_ms=elapsed_ms,
                 driver_ms=driver_ms, cpu_ms=cpu_ms,
                 setup_failed=setup_failed, output_exceeded=kill_reason == "output",
+                answer=None if answer_b is None else answer_b[:ANSWER_LIMIT_BYTES].decode("utf-8", errors="replace"),
+                answer_exceeded=answer_b is not None and len(answer_b) > ANSWER_LIMIT_BYTES,
             )
 
         except asyncio.TimeoutError:
@@ -392,15 +404,31 @@ class NsjailSandbox:
         stdin.close()
 
     @staticmethod
-    def _read_driver_ms(stats_path: str) -> Optional[int]:
+    def _open_jail_file(path: str):
+        """
+        A regular file the jail wrote, open for binary reading; None if there is none.
+        The executor reads as root, so it never follows a link or blocks on a FIFO.
+        """
+        if not path:
+            return None
+        try:
+            f = open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK))
+        except OSError:
+            return None
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            f.close()
+            return None
+        return f
+
+    @classmethod
+    def _read_driver_ms(cls, stats_path: str) -> Optional[int]:
         """The driver's last "driver_ns <int>" line in the stats file, in ms; None if absent."""
         driver_ms = None
-        try:
-            with open(stats_path, "r") as f:
+        f = cls._open_jail_file(stats_path)
+        if f:
+            with f:
                 for line in f:
                     parts = line.split()
-                    if len(parts) == 2 and parts[0] == "driver_ns" and parts[1].isdigit():
+                    if len(parts) == 2 and parts[0] == b"driver_ns" and parts[1].isdigit():
                         driver_ms = (int(parts[1]) + 500_000) // 1_000_000
-        except OSError:
-            pass
         return driver_ms

@@ -21,9 +21,7 @@ from languages import LANGUAGES
 from languages.python import PythonLanguage
 from models import ExecutionRequest
 
-PY_DRV = "from solution import f\nprint(f())\n"
-CPP_DRV = '#include <iostream>\n#include "solution.cpp"\nint main(){ std::cout << f() << std::endl; }\n'
-JAVA_DRV = "public class Main { public static void main(String[] a){ System.out.println(Solution.f()); } }"
+from tests.test_executor import CPP_DRIVER, F_DRIVER, JAVA_DRIVER
 
 
 class UnlaunchableRun(PythonLanguage):
@@ -44,34 +42,34 @@ LANGUAGES["broken-compile"] = UnlaunchableCompile()
 CASES = [
     ("java-64mb-ok", "java",
      "public class Solution { static long f(){ long s=0; int[][] a=new int[64][];"
-     " for(int i=0;i<64;i++){a[i]=new int[262144]; s+=a[i].length;} return s>0?42:0; } }", JAVA_DRV, 5000, 128, "ACC"),
+     " for(int i=0;i<64;i++){a[i]=new int[262144]; s+=a[i].length;} return s>0?42:0; } }", JAVA_DRIVER, 5000, 128, "ACC"),
     ("java-300mb-mle", "java",
      "public class Solution { static long f(){ long s=0; int[][] a=new int[300][];"
-     " for(int i=0;i<300;i++){a[i]=new int[262144]; s+=a[i].length;} return s>0?42:0; } }", JAVA_DRV, 5000, 128, "MLE"),
+     " for(int i=0;i<300;i++){a[i]=new int[262144]; s+=a[i].length;} return s>0?42:0; } }", JAVA_DRIVER, 5000, 128, "MLE"),
     ("cpp-2gb-mle", "cpp",
-     "#include <vector>\nlong f(){ std::vector<char> v(2000000000,1); return v.size()>0?42:0; }\n", CPP_DRV, 5000, 128, "MLE"),
+     "#include <vector>\nlong f(){ std::vector<char> v(2000000000,1); return v.size()>0?42:0; }\n", CPP_DRIVER, 5000, 128, "MLE"),
     ("py-200mb-mle", "python",
-     "def f():\n    x=' '*(200*1024*1024)\n    return 42 if len(x) else 0\n", PY_DRV, 5000, 128, "MLE"),
-    ("py-loop-tle", "python", "def f():\n    while True: pass\n", PY_DRV, 1000, 64, "TLE"),
-    ("cpp-loop-tle", "cpp", "long f(){ volatile long i=0; while(true) i++; return i; }\n", CPP_DRV, 1000, 64, "TLE"),
-    ("py-sleeper-tle", "python", "import time\ndef f():\n    time.sleep(60)\n    return 42\n", PY_DRV, 1000, 64, "TLE"),
+     "def f():\n    x=' '*(200*1024*1024)\n    return 42 if len(x) else 0\n", F_DRIVER, 5000, 128, "MLE"),
+    ("py-loop-tle", "python", "def f():\n    while True: pass\n", F_DRIVER, 1000, 64, "TLE"),
+    ("cpp-loop-tle", "cpp", "long f(){ volatile long i=0; while(true) i++; return i; }\n", CPP_DRIVER, 1000, 64, "TLE"),
+    ("py-sleeper-tle", "python", "import time\ndef f():\n    time.sleep(60)\n    return 42\n", F_DRIVER, 1000, 64, "TLE"),
     ("py-slow-acc", "python",
      "import time\ndef f():\n    t=time.process_time()\n    while time.process_time()-t<2.2: pass\n    return 42\n",
-     PY_DRV, 1000, 64, "ACC"),   # 1000ms x3 python = 3000ms CPU budget; 2.2s passes
-    ("cpp-segv-re", "cpp", "long f(){ int* p=0; *p=1; return *p; }\n", CPP_DRV, 2000, 64, "RE", "SIGSEGV"),
+     F_DRIVER, 1000, 64, "ACC"),   # 1000ms x3 python = 3000ms CPU budget; 2.2s passes
+    ("cpp-segv-re", "cpp", "long f(){ int* p=0; *p=1; return *p; }\n", CPP_DRIVER, 2000, 64, "RE", "SIGSEGV"),
     # D1: a program's own exit code is never a worker failure nor a signal
-    ("py-exit255-re", "python", "import sys\ndef f():\n    sys.exit(255)\n", PY_DRV, 1000, 64, "RE", "exit code 255"),
+    ("py-exit255-re", "python", "import sys\ndef f():\n    sys.exit(255)\n", F_DRIVER, 1000, 64, "RE", "exit code 255"),
     ("py-stderr-exit-re", "python", "import sys\ndef f():\n    print('oops', file=sys.stderr)\n    sys.exit(3)\n",
-     PY_DRV, 1000, 64, "RE", "exit code 3"),
-    ("py-exit139-re", "python", "import sys\ndef f():\n    sys.exit(139)\n", PY_DRV, 1000, 64, "RE", "exit code 139"),
-    ("cpp-sigsys-re", "cpp", "#include <sched.h>\nlong f(){ unshare(0); return 42; }\n", CPP_DRV, 2000, 64,
+     F_DRIVER, 1000, 64, "RE", "exit code 3"),
+    ("py-exit139-re", "python", "import sys\ndef f():\n    sys.exit(139)\n", F_DRIVER, 1000, 64, "RE", "exit code 139"),
+    ("cpp-sigsys-re", "cpp", "#include <sched.h>\nlong f(){ unshare(0); return 42; }\n", CPP_DRIVER, 2000, 64,
      "RE", "forbidden syscall"),
     # A runtime memory marker after a lot of stderr is still seen (stderr keeps its tail)
     ("py-noisy-memerr-mle", "python",
      "import sys\ndef f():\n    sys.stderr.write('e' * 300000 + '\\n')\n    x = 'x' * (10**12)\n    return 42\n",
-     PY_DRV, 1000, 64, "MLE"),
-    ("run-setup-ie", "broken-run", "def f():\n    return 42\n", PY_DRV, 1000, 64, "IE"),
-    ("compile-setup-ie", "broken-compile", "def f():\n    return 42\n", PY_DRV, 1000, 64, "IE"),
+     F_DRIVER, 1000, 64, "MLE"),
+    ("run-setup-ie", "broken-run", "def f():\n    return 42\n", F_DRIVER, 1000, 64, "IE"),
+    ("compile-setup-ie", "broken-compile", "def f():\n    return 42\n", F_DRIVER, 1000, 64, "IE"),
 ]
 EXPECTED = {"input": "", "expectedOutput": "42"}
 
@@ -96,7 +94,7 @@ async def main():
 
     # too many test cases -> IE
     report = await judge.judge(ExecutionRequest(
-        job_id="too-many", language="python", user_code="def f():\n    return 42\n", driver_code=PY_DRV,
+        job_id="too-many", language="python", user_code="def f():\n    return 42\n", driver_code=F_DRIVER,
         task="SUBMIT_CODE", time_limit=5000, memory_limit=64, test_cases=[EXPECTED]*(config.execution.max_testcases+1)))
     ok = report.status_code == "IE"; failures += 0 if ok else 1
     print(f"{'PASS' if ok else 'FAIL'} {'too-many-tc':16s} -> {report.status_code:3s} (want IE)")
@@ -104,7 +102,7 @@ async def main():
     # TLE keeps partial output
     report = await judge.judge(ExecutionRequest(
         job_id="tle-output", language="python",
-        user_code="def f():\n    print('debug marker 123')\n    while True: pass\n", driver_code=PY_DRV,
+        user_code="def f():\n    print('debug marker 123')\n    while True: pass\n", driver_code=F_DRIVER,
         task="SUBMIT_CODE", time_limit=1000, memory_limit=64, test_cases=[EXPECTED]))
     kept = report.failed_testcase and "debug marker 123" in (report.failed_testcase.std_output or "")
     failures += 0 if kept else 1
@@ -117,7 +115,7 @@ async def main():
     t0 = time.monotonic()
     report = await judge.judge(ExecutionRequest(
         job_id="stdout-flood", language="python",
-        user_code="def f():\n    while True: print('x' * 65536)\n", driver_code=PY_DRV,
+        user_code="def f():\n    while True: print('x' * 65536)\n", driver_code=F_DRIVER,
         task="SUBMIT_CODE", time_limit=1000, memory_limit=64, test_cases=[EXPECTED]))
     wall = time.monotonic() - t0
     peak = tracemalloc.get_traced_memory()[1]
@@ -129,7 +127,7 @@ async def main():
 
     report = await judge.judge(ExecutionRequest(
         job_id="stdout-under-cap", language="python",
-        user_code=f"def f():\n    print('x' * {cap - 100})\n    return 42\n", driver_code=PY_DRV,
+        user_code=f"def f():\n    print('x' * {cap - 100})\n    return 42\n", driver_code=F_DRIVER,
         task="SUBMIT_CODE", time_limit=2000, memory_limit=64, test_cases=[EXPECTED]))
     ok = report.status_code == "ACC"; failures += 0 if ok else 1
     print(f"{'PASS' if ok else 'FAIL'} {'stdout-under-cap':16s} -> {report.status_code:3s} (want ACC)")
@@ -139,7 +137,7 @@ async def main():
     report = await judge.judge(ExecutionRequest(
         job_id="stderr-flood", language="python",
         user_code="import sys\ndef f():\n    for _ in range(64): sys.stderr.write('e' * 65536)\n    sys.exit(3)\n",
-        driver_code=PY_DRV, task="SUBMIT_CODE", time_limit=2000, memory_limit=64, test_cases=[EXPECTED]))
+        driver_code=F_DRIVER, task="SUBMIT_CODE", time_limit=2000, memory_limit=64, test_cases=[EXPECTED]))
     stderr_len = len(report.failed_testcase.stderr or "") if report.failed_testcase else -1
     ok = (report.status_code == "RE" and "exit code 3" in (report.runtime_error or "")
           and 0 < stderr_len <= cap)
@@ -151,7 +149,7 @@ async def main():
     t0 = time.monotonic()
     report = await judge.judge(ExecutionRequest(
         job_id="stderr-flood-ole", language="python",
-        user_code="import sys\ndef f():\n    while True: sys.stderr.write('e' * 65536)\n", driver_code=PY_DRV,
+        user_code="import sys\ndef f():\n    while True: sys.stderr.write('e' * 65536)\n", driver_code=F_DRIVER,
         task="SUBMIT_CODE", time_limit=1000, memory_limit=64, test_cases=[EXPECTED]))
     wall = time.monotonic() - t0
     ok = report.status_code == "OLE" and wall < 1

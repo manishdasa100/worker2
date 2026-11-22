@@ -84,8 +84,8 @@ class TestCaseResult:
     status: TestStatus
     input_data: str = ""
     expected_output: str = ""
-    actual_output: str = ""
-    std_output: str = ""                   # Debug output (everything but the answer line)
+    actual_output: str = ""                # The answer as the driver wrote it (any number of lines)
+    std_output: str = ""                   # Debug output: everything the program printed
     stderr: str = ""
     runtime_ms: int = 0
     memory_mb: int = 0
