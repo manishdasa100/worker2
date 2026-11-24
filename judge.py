@@ -16,6 +16,7 @@ sandbox.compile() instead of a host subprocess.
 import asyncio
 import logging
 import math
+import re
 import signal
 import time
 from dataclasses import dataclass
@@ -93,6 +94,12 @@ def floats_close(got: str, want: str, abs_eps: float, rel_eps: float) -> bool:
     if not (math.isfinite(x) and math.isfinite(y)):
         return False
     return abs(x - y) <= max(abs_eps, rel_eps * abs(y))
+
+
+def error_name(stderr: str, pattern: Optional[str]) -> Optional[str]:
+    """The runtime error's name: the group that matched in pattern's last match in stderr, at most 80 characters."""
+    matches = list(re.finditer(pattern, stderr, re.MULTILINE)) if pattern else []
+    return matches[-1].group(matches[-1].lastindex)[:80] if matches else None
 
 
 def signal_name(number: int) -> str:
@@ -198,7 +205,7 @@ class Judge:
                     job_id=job_id, command=lang.run_command(memory_limit), code_dir=code_dir,
                     toolchain=lang.run_toolchain,
                     test_cases=request.test_cases, time_limit_ms=time_limit_ms,
-                    memory_limit=memory_limit, oom_markers=lang.oom_error_markers,
+                    memory_limit=memory_limit, lang=lang,
                     stop_on_failure=(request.task == "SUBMIT_CODE"), checker=request.checker)
 
                 report = self._build_report(request, test_results)
@@ -252,14 +259,14 @@ class Judge:
     # ---- running + classification (preserved from worker1) ------------------
 
     async def _run_test_cases(self, job_id, command, code_dir, toolchain, test_cases, time_limit_ms,
-                              memory_limit, oom_markers, stop_on_failure, checker) -> List[TestCaseResult]:
+                              memory_limit, lang, stop_on_failure, checker) -> List[TestCaseResult]:
         results = []
         for i, test_case in enumerate(test_cases):
             input_data = test_case.get("input", "")
             expected_output = test_case.get("expectedOutput", "").rstrip()
             sr = await self.sandbox.run(command=command, code_dir=code_dir, toolchain=toolchain, stdin_data=input_data,
                                         time_limit_ms=time_limit_ms, memory_limit=memory_limit)
-            tc = self._evaluate_test_case(i, sr, input_data, expected_output, oom_markers, checker)
+            tc = self._evaluate_test_case(i, sr, input_data, expected_output, lang, checker)
             results.append(tc)
             if stop_on_failure and tc.status != TestStatus.PASSED:
                 logger.info("[%s] Test case %d failed, stopping (SUBMIT_CODE)", job_id, i)
@@ -267,7 +274,7 @@ class Judge:
         return results
 
     def _evaluate_test_case(self, index, sandbox_result: SandboxResult, input_data,
-                            expected_output, oom_markers=(), checker=None) -> TestCaseResult:
+                            expected_output, lang, checker=None) -> TestCaseResult:
         cap = self.config.execution.max_output_bytes
         partial_stdout = sandbox_result.stdout[:cap]
         partial_stderr = (sandbox_result.stderr or "")[:cap]
@@ -283,7 +290,7 @@ class Judge:
                                   std_output=partial_stdout, stderr=partial_stderr,
                                   reason=f"{sandbox_result.time_limit_hit} time limit exceeded", **measured)
 
-        runtime_oom = any(m in (sandbox_result.stderr or "") for m in oom_markers)
+        runtime_oom = any(m in (sandbox_result.stderr or "") for m in lang.oom_error_markers)
         if sandbox_result.oom_killed or (sandbox_result.exit_code != 0 and runtime_oom):
             return TestCaseResult(index, TestStatus.MEMORY_EXCEED, input_data, expected_output,
                                   std_output=partial_stdout, stderr=partial_stderr,
@@ -309,6 +316,10 @@ class Judge:
             else:
                 error_msg = f"Runtime error (exit code {sandbox_result.exit_code})" + (f"\n{stderr}" if stderr else "")
                 reason = f"exit code {sandbox_result.exit_code}"
+            # Only stderr: debug output and the answer can't fake a name.
+            name = error_name(sandbox_result.stderr or "", lang.error_name_pattern)
+            if name and sandbox_result.signal != signal.SIGSYS:
+                reason += f": {name}"
             return TestCaseResult(index, TestStatus.RUNTIME_ERROR, input_data, expected_output,
                                   std_output=sandbox_result.stdout, stderr=stderr, error_message=error_msg,
                                   reason=reason, **measured)

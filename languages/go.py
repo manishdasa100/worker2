@@ -26,6 +26,9 @@ class GoLanguage(BaseLanguage):
     time_multiplier = 1.5
     memory_baseline_mb = 8
     oom_error_markers = ("runtime: out of memory",)   # "fatal error: ...", exit 2
+    # A runtime panic's kind without its details ("index out of range [5] with length 3"),
+    # else any other panic is just "panic".
+    error_name_pattern = r"^(?:panic: (runtime error: [a-z :]*[a-z])|(panic): )"
 
     @property
     def name(self) -> str:

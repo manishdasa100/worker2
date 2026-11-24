@@ -97,7 +97,7 @@ class Calibrator:
                 sr = await self.sandbox.run(command=command, code_dir=code_dir, toolchain=lang.run_toolchain,
                                             stdin_data=input_data,
                                             time_limit_ms=time_limit_ms, memory_limit=memory_limit)
-                tc = self.judge._evaluate_test_case(i, sr, input_data, expected, lang.oom_error_markers,
+                tc = self.judge._evaluate_test_case(i, sr, input_data, expected, lang,
                                                     checker)
                 entry["samples"].append({"run": run_no, "runtime_ms": sr.runtime_ms, "driver_ms": sr.driver_ms,
                                          "wall_ms": sr.wall_ms,

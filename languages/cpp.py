@@ -15,6 +15,7 @@ class CppLanguage(BaseLanguage):
     time_multiplier = 1.0
     memory_baseline_mb = 0
     oom_error_markers = ("std::bad_alloc",)   # failed alloc -> uncaught bad_alloc (SIGABRT)
+    error_name_pattern = r"^terminate called after throwing an instance of '([^']+)'"
 
     @property
     def name(self) -> str:

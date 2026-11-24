@@ -20,7 +20,8 @@ before, apart from the additive fields and the `worker_type` rename below.
   checker is published `FAILED` with an `error` naming the cap; nothing is clamped.
 - **Test outcomes** (in `test_results` / `failed_testcase`): each carries
   `cpu_ms`, and each that failed on an error or a limit a `reason` (`exit code 1`,
-  `signal SIGSEGV`, `forbidden syscall`, `cpu time limit exceeded`,
+  `exit code 1: IndexError`, `signal SIGABRT: std::out_of_range`, `signal SIGSEGV`,
+  `forbidden syscall`, `cpu time limit exceeded`,
   `no answer written`, `answer limit exceeded`, ...). `actual_output` is the
   answer as written, possibly several lines; `std_output` is everything printed.
 - **Results**: XADD'd to `stream:execution-results`. Entry field `body` = JSON

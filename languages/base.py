@@ -26,10 +26,14 @@ Per-language fairness knobs (applied by the judge):
   oom_error_markers   — stderr substrings meaning the RUNTIME itself reported
                         memory exhaustion (e.g. JVM OutOfMemoryError exits 1
                         before the cgroup OOM killer). Lets the judge class it MLE.
+  error_name_pattern  — regex (multiline) finding a runtime error's name in stderr;
+                        the text of the group that matched (one, or one per alternative)
+                        in its last match is added to a Runtime Error's reason
+                        ("exit code 1: IndexError"). None: no names.
 """
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import List
+from typing import List, Optional
 
 LOADER = "/lib64/ld-linux-x86-64.so.2"
 # What any dynamically linked program needs: the loader and the shared libraries.
@@ -48,6 +52,7 @@ class BaseLanguage(ABC):
     time_multiplier: float = 1.0
     memory_baseline_mb: int = 0
     oom_error_markers: tuple = ()
+    error_name_pattern: Optional[str] = None
 
     @property
     @abstractmethod

@@ -161,6 +161,10 @@ MATRIX = {
 }
 OOM_MARKERS = {"python": "MemoryError", "cpp": "std::bad_alloc", "java": "java.lang.OutOfMemoryError",
                "go": "runtime: out of memory", "rust": "memory allocation of"}
+# Each "RE" solution's reason: its exit code or signal, then the error's name from stderr.
+RE_REASONS = {"python": "exit code 1: ValueError", "cpp": "signal SIGSEGV",
+              "java": "exit code 1: java.lang.RuntimeException", "c": "signal SIGSEGV",
+              "go": "exit code 2: panic", "javascript": "exit code 1: Error", "rust": "exit code 101: panic"}
 
 
 class Verdicts(unittest.TestCase):
@@ -191,6 +195,39 @@ class TestVerdictMatrix(Verdicts):
                     else:   # a plain mismatch has no reason, everything else does
                         self.assertEqual(bool(report["failed_testcase"]["reason"]), case != "WA")
                         self.assertIsInstance(report["failed_testcase"]["cpu_ms"], int)
+                    if case == "RE":
+                        self.assertEqual(report["failed_testcase"]["reason"], RE_REASONS[language])
+
+
+class TestRuntimeErrorNames(Verdicts):
+    def test_an_uncaught_error_names_itself_in_the_reason(self):
+        drivers = {language: driver for language, (driver, _) in MATRIX.items()}
+        for language, solution, reason in (
+            ("python", "def f():\n    return [][1]\n", "exit code 1: IndexError"),
+            # The message ('secret') can hold a hidden test case's data: only the name is taken.
+            ("python", "class Boom(Exception):\n    pass\ndef f():\n    raise Boom('secret')\n",
+             "exit code 1: solution.Boom"),
+            ("python", f"class {'E' * 100}(Exception):\n    pass\ndef f():\n    raise {'E' * 100}()\n",
+             "exit code 1: " + ("solution." + "E" * 100)[:80]),
+            ("java", java_solution("int[] a = new int[3]; int i = 5; return a[i];"),
+             "exit code 1: java.lang.ArrayIndexOutOfBoundsException"),
+            ("cpp", "#include <vector>\nint f() { std::vector<int> v; return v.at(5); }\n",
+             "signal SIGABRT: std::out_of_range"),
+            ("javascript", js_solution("const o = null; return o.x;"), "exit code 1: TypeError"),
+            ("javascript", js_solution("require('assert').strictEqual(1, 2); return 42;"),
+             "exit code 1: AssertionError"),
+            ("go", go_solution("a := []int{1, 2, 3}\ni := 5\nreturn a[i]"),
+             "exit code 2: runtime error: index out of range"),
+        ):
+            with self.subTest(language=language, reason=reason):
+                report = self.verdict(executor.run_job(**job(language, solution, drivers[language])), "RE")
+                self.assertEqual(report["failed_testcase"]["reason"], reason)
+
+    def test_a_traceback_printed_to_stdout_names_nothing(self):
+        report = self.verdict(executor.run_job(**python_job(
+            "import sys\ndef f():\n    print('Traceback (most recent call last):\\nFakeError: x')\n"
+            "    sys.exit(3)\n")), "RE")
+        self.assertEqual(report["failed_testcase"]["reason"], "exit code 3")
 
 
 class TestCpp(Verdicts):
@@ -286,6 +323,7 @@ class TestGo(Verdicts):
         report = self.verdict(executor.run_job(**job("go", MATRIX["go"][1]["RE"], GO_DRIVER)), "RE")
         self.assertIn("exit code 2", report["runtime_error"])
         self.assertIn("panic: boom", report["runtime_error"])
+        self.assertEqual(report["failed_testcase"]["reason"], "exit code 2: panic")
 
 
 class TestJavaScript(Verdicts):
@@ -327,6 +365,7 @@ class TestRust(Verdicts):
         report = self.verdict(executor.run_job(**job("rust", MATRIX["rust"][1]["RE"], RUST_DRIVER)), "RE")
         self.assertIn("exit code 101", report["runtime_error"])
         self.assertIn("boom", report["runtime_error"])
+        self.assertEqual(report["failed_testcase"]["reason"], "exit code 101: panic")
 
     def test_recursive_dfs_of_depth_100000_fits_a_128_mb_budget(self):
         solution = ("fn depth(adj: &[Vec<usize>], u: usize, p: usize) -> usize {\n"

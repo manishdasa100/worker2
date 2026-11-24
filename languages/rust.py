@@ -21,6 +21,7 @@ class RustLanguage(BaseLanguage):
     # Compiled to native code with no runtime: the reference language's x1 and no baseline,
     # so the base defaults stand.
     oom_error_markers = ("memory allocation of",)   # "memory allocation of N bytes failed", SIGABRT
+    error_name_pattern = r"^thread .* (panic)ked at "   # "thread 'main' panicked at src/..."
 
     @property
     def name(self) -> str:

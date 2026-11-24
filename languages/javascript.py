@@ -25,6 +25,8 @@ class JavaScriptLanguage(BaseLanguage):
     # V8's own "FATAL ERROR: ... JavaScript heap out of memory". With the heap as large
     # as the limit, the memory watch usually kills a heap blow-up first (MLE either way).
     oom_error_markers = ("JavaScript heap out of memory",)
+    # "TypeError: Cannot read properties of null", "AssertionError [ERR_ASSERTION]: ..."
+    error_name_pattern = r"^(\w*Error)(?: \[\w+\])?(?::|$)"
 
     @property
     def name(self) -> str:

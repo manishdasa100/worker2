@@ -27,6 +27,7 @@ class JavaLanguage(BaseLanguage):
     time_multiplier = 2.0
     memory_baseline_mb = 192
     oom_error_markers = ("java.lang.OutOfMemoryError",)   # heap death below cgroup limit, exit 1
+    error_name_pattern = r'^Exception in thread "[^"]*" ([\w.$]+)'
 
     @property
     def name(self) -> str:

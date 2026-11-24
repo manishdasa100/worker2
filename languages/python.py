@@ -18,6 +18,8 @@ class PythonLanguage(BaseLanguage):
     time_multiplier = 3.0
     memory_baseline_mb = 16
     oom_error_markers = ("MemoryError",)   # malloc / rlimit_as exhaustion
+    # The unindented line ending a traceback: "IndexError: ...", "solution.Boom: ...".
+    error_name_pattern = r"^Traceback \(most recent call last\):\n(?:[ \t].*\n)*([A-Za-z_][\w.<>]*)(?::|$)"
 
     @property
     def name(self) -> str:
