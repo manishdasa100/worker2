@@ -5,6 +5,9 @@ Seam A: a real executor container under runsc, reached only through its socket.
         executor.run_job(job_id=..., language=..., ...)   # -> response dict
         executor.ready()                                  # -> the latest self-test report
 
+It serves the executor the host clock with the consumer's own code
+(host_clock.py), as in production; stop_clock() takes it away.
+
 Entering waits for the startup self-test and fails unless it passed; pass
 require_ready=False to inspect a failing one. docker_args go to `docker run`;
 cpu is the core it is pinned to (slot 1's, core 1, by default).
@@ -18,10 +21,15 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import host_clock  # noqa: E402  the consumer's code
+
 IMAGE = os.environ.get("EXECUTOR_IMAGE", "codinglemons-executor")
 RUNTIME = os.environ.get("EXECUTOR_RUNTIME", "runsc-executor")
 STARTUP_TIMEOUT_S = 60
@@ -41,6 +49,7 @@ class ExecutorContainer:
         os.chmod(self.dir, 0o777)                         # the container's root binds the socket here
         self.socket = os.path.join(self.dir, "executor.sock")
         self.container = None
+        self.clock = None       # (stop, thread) while the clock is served
 
     def __enter__(self):
         # Host network for the build only, so apt works on hosts whose bridge can't resolve.
@@ -52,6 +61,7 @@ class ExecutorContainer:
              f"--cpuset-cpus={self.cpu}",
              "-v", f"{self.dir}:/run/executor", *self.docker_args, IMAGE],
             check=True, capture_output=True, text=True).stdout.strip()
+        self.serve_clock()
         deadline = time.monotonic() + STARTUP_TIMEOUT_S
         while not os.access(self.socket, os.W_OK):     # bound, then chmod'ed for us
             if time.monotonic() > deadline or not self._running():
@@ -71,10 +81,34 @@ class ExecutorContainer:
         return self
 
     def __exit__(self, *exc):
+        if self.clock:
+            self.clock[0].set()     # its connection ends with the container
+            self.clock = None
         if self.container:
             subprocess.run(["docker", "rm", "-f", self.container], capture_output=True)
             self.container = None
         shutil.rmtree(self.dir, ignore_errors=True)
+
+    def serve_clock(self):
+        """Serve the host clock as the consumer does, reconnecting after a drop."""
+        stop = threading.Event()
+        thread = threading.Thread(target=host_clock.serve, args=(self.socket, stop), daemon=True)
+        thread.start()
+        self.clock = (stop, thread)
+
+    def stop_clock(self) -> socket.socket:
+        """
+        Stop serving the clock. Returns a clock connection that takes the served one's
+        place and never answers; close it to leave the executor none.
+        """
+        stop, thread = self.clock
+        stop.set()
+        silent = socket.socket(socket.AF_UNIX)
+        silent.connect(self.socket)
+        silent.sendall(host_clock.CLOCK_REQUEST)
+        thread.join(10)         # the executor closes the connection it replaces
+        self.clock = None
+        return silent
 
     def send(self, line: bytes) -> dict:
         """One connection: send `line`, read the one-line JSON response."""

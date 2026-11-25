@@ -3,7 +3,7 @@ Executor: judges jobs inside a runsc container, one at a time, for whoever
 connects to its unix socket (ADR-0001). Holds no secrets and has no network.
 
 Protocol: one newline-terminated JSON request and one JSON response line per
-connection.
+connection, except the clock connection.
 
     {"method": "run_job", "job": {<ExecutionRequest fields>}}
       -> {"status": "COMPLETED", "report": {<ExecutionReport fields>}}
@@ -14,6 +14,13 @@ connection.
     {"method": "ready"}
       -> {"ready": bool, "ran_at": <ISO time or null>, "overhead": {...},
           "checks": [{"name", "ok", "detail", "not_applicable"?}]}   (selftest.py)
+    {"method": "clock"}       opened and kept by the consumer (host_clock.py): the
+                              executor sends an empty line for each reading of the
+                              host clock, answered {"cpu_ns": <count>}
+
+`ready` and run_job read the host clock first: without a working clock
+connection the executor is not ready (the `host_clock` check). A job that loses
+it mid-run is a worker failure.
 
 The containment self-test runs at startup and every SELF_TEST_INTERVAL_S, holding
 the same lock as jobs, so it never runs beside one.
@@ -26,6 +33,7 @@ import json
 import logging
 import os
 import sys
+from typing import Optional
 
 import cgroups
 from config import load_config
@@ -40,11 +48,57 @@ logger = logging.getLogger("executor")
 # 2 x 256 KiB of code), JSON-escaped at up to 2x. Bigger fails as too large.
 MAX_REQUEST_BYTES = 128 * 1024 * 1024
 SELF_TEST_INTERVAL_S = int(os.environ.get("SELF_TEST_INTERVAL_S", 600))
+# The consumer answers from a few files in /proc and /sys, in about a millisecond.
+CLOCK_TIMEOUT_S = 1
+
+
+class HostClock:
+    """The latest clock connection from the consumer, read on demand."""
+
+    def __init__(self):
+        self._connection = None     # (reader, writer)
+        self._lock = asyncio.Lock()
+        self.drops = 0              # connections lost or replaced
+
+    def attach(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._drop()
+        self._connection = (reader, writer)
+
+    def holds(self, writer: asyncio.StreamWriter) -> bool:
+        return self._connection is not None and self._connection[1] is writer
+
+    async def read_ns(self) -> int:
+        """The slot's host clock in ns. Raises ConnectionError without a clock connection or an answer."""
+        async with self._lock:
+            if self._connection is None:
+                raise ConnectionError("no clock connection")
+            connection = reader, writer = self._connection
+            answered = False
+            try:
+                writer.write(b"\n")
+                await writer.drain()
+                cpu_ns = json.loads(await asyncio.wait_for(reader.readline(), CLOCK_TIMEOUT_S))["cpu_ns"]
+                if type(cpu_ns) is not int:
+                    raise ValueError(f"cpu_ns {cpu_ns!r}")
+                answered = True
+                return cpu_ns
+            except Exception as e:
+                raise ConnectionError(f"host clock reading failed: {type(e).__name__}: {e}") from e
+            finally:
+                if not answered and self._connection is connection:
+                    self._drop()        # a late answer would be read as the next reading, even after a cancel
+
+    def _drop(self) -> None:
+        if self._connection is not None:
+            self._connection[1].close()
+            self._connection = None
+            self.drops += 1
 
 
 class Executor:
     def __init__(self, judge: Judge):
         self.judge = judge
+        self.clock = HostClock()
         self._one_job = asyncio.Lock()
         self.report = not_ready("the first self-test has not finished")
 
@@ -61,38 +115,65 @@ class Executor:
             except ValueError as e:    # longer than MAX_REQUEST_BYTES
                 response = failed(f"request too large: {e}")
             else:
-                response = await self.respond(line)
-            writer.write(json.dumps(response).encode() + b"\n")
-            await writer.drain()
+                response = await self.respond(line, reader, writer)
+            if response is not None:
+                writer.write(json.dumps(response).encode() + b"\n")
+                await writer.drain()
         except Exception:
             logger.exception("Connection failed")
         finally:
-            writer.close()
+            if not self.clock.holds(writer):
+                writer.close()
 
-    async def respond(self, line: bytes) -> dict:
+    async def respond(self, line: bytes, reader: asyncio.StreamReader,
+                      writer: asyncio.StreamWriter) -> Optional[dict]:
+        """The response to one request; None for a clock connection, which is kept."""
         try:
             message = json.loads(line)
-            if isinstance(message, dict) and message.get("method") == "ready":
-                return self.report
-            if not isinstance(message, dict) or message.get("method") != "run_job":
-                raise ValueError("expected method run_job or ready")
+            method = message.get("method") if isinstance(message, dict) else None
+            if method == "clock":
+                self.clock.attach(reader, writer)
+                return None
+            if method == "ready":
+                return await self.readiness()
+            if method != "run_job":
+                raise ValueError("expected method run_job, ready or clock")
             request = ExecutionRequest(**message["job"])
         except (ValueError, TypeError, KeyError) as e:
             logger.warning("Malformed request: %s", e)
             return failed(f"malformed run_job message: {e}")
 
         async with self._one_job:
-            if not self.report["ready"]:
-                failing = ", ".join(c["name"] for c in self.report["checks"] if not c["ok"])
+            readiness = await self.readiness()
+            if not readiness["ready"]:
+                failing = ", ".join(c["name"] for c in readiness["checks"] if not c["ok"])
                 return {"status": "NOT_READY", "error": f"executor not ready: {failing}"}
+            drops = self.clock.drops
             try:
                 report = await self.judge.judge(request)
             except Exception as e:      # e.g. a field of the wrong type
                 logger.exception("[%s] Judge failed", request.job_id)
                 return failed(f"judge failed: {e}")
+            try:
+                await self.clock.read_ns()
+                if self.clock.drops != drops:
+                    raise ConnectionError("the clock connection dropped")
+            except ConnectionError as e:
+                logger.error("[%s] Lost the host clock mid-run: %s", request.job_id, e)
+                return failed(f"lost the host clock mid-run: {e}")
         if report.status_code in WORKER_FAILURE_CODES:
             return failed(report.internal_error or report.status_msg)
         return {"status": "COMPLETED", "report": dataclasses.asdict(report)}
+
+    async def readiness(self) -> dict:
+        """The latest self-test, with the host clock checked now: it can drop between self-tests."""
+        try:
+            clock = {"name": "host_clock", "ok": True,
+                     "detail": f"{await self.clock.read_ns() // 1_000_000} ms of CPU on the host"}
+        except ConnectionError as e:
+            clock = {"name": "host_clock", "ok": False, "detail": str(e)}
+        return {**self.report, "ready": self.report["ready"] and clock["ok"],
+                "checks": [*self.report["checks"], clock]}
 
 
 def failed(error: str) -> dict:

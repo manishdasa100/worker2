@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -21,7 +22,7 @@ KILLS = {f"seccomp_kills_{s}" for s in ("ptrace", "unshare", "mount", "chroot", 
 RUN_CHECKS = {"overhead", "memory_limit", "cpu_time_limit", "cpu_kill_latency", "wall_time_limit",
               "pids_limit", "output_limit", *KILLS, "no_fork_in_run_phase", "no_sockets", "x32_abi_blocked", "io_uring_blocked",
               "ioctl_high_bits_blocked", "no_capabilities", "default_action_denies_unlisted",
-              "filesystem_isolation"}
+              "filesystem_isolation", "host_clock"}
 COMPILE_CHECKS = {*(f"compile_{k}" for k in KILLS), "compile_no_sockets",
                   "compile_x32_abi_blocked", "compile_io_uring_blocked", "compile_ioctl_high_bits_blocked",
                   "compile_no_capabilities", "compile_default_action_denies_unlisted",
@@ -29,6 +30,7 @@ COMPILE_CHECKS = {*(f"compile_{k}" for k in KILLS), "compile_no_sockets",
 SMOKE_CHECKS = {f"smoke_{language}" for language in
                 ("python", "cpp", "java", "c", "go", "javascript", "rust")}
 ACCEPTED = python_job("def f():\n    return 42\n")
+SLEEPS = python_job("import time\ndef f():\n    time.sleep(2)\n    return 42\n", time_limit=2000)
 
 
 def failing(report):
@@ -78,6 +80,36 @@ class TestHealthyExecutor(ExecutorCase):
         verdicts.append(self.executor.run_job(**ACCEPTED)["report"]["status_code"])
         self.assertEqual(set(verdicts), {"ACC"})
         self.assertTrue(self.executor.ready()["ready"])
+
+
+class TestHostClock(ExecutorCase):
+    """The harness serves the clock with the consumer's code; these tests take it away."""
+
+    def tearDown(self):
+        if self.executor.clock is None:
+            self.executor.serve_clock()
+        deadline = time.monotonic() + 30
+        while not self.executor.ready()["ready"]:
+            self.assertLess(time.monotonic(), deadline, "not ready again once the clock is back")
+            time.sleep(0.5)
+
+    def test_a_clock_that_does_not_answer_or_is_gone_makes_the_executor_not_ready(self):
+        with self.executor.stop_clock():     # holds the clock's place, never answers
+            report = self.executor.ready()
+            self.assertFalse(report["ready"])
+            self.assertEqual(failing(report), {"host_clock"})
+        report = self.executor.ready()
+        self.assertEqual(failing(report), {"host_clock"})
+        self.assertRefused()
+
+    def test_a_job_that_loses_the_clock_mid_run_is_a_worker_failure(self):
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(self.executor.run_job, **SLEEPS)
+            time.sleep(1)
+            self.executor.stop_clock().close()
+            response = running.result()
+        self.assertEqual(response["status"], "FAILED", response)
+        self.assertIn("host clock", response["error"])
 
 
 class TestWeakenedRunPolicy(ExecutorCase):

@@ -8,6 +8,10 @@ everything Redis lives in RedisTransport, everything verdict in the executor.
 This module is the control flow: readiness, liveness, slots, in-flight
 keep-alive, draining, shutdown.
 
+Host clock: from start to shutdown, a thread per slot keeps a clock connection
+open to its executor and answers its readings (host_clock.py, ADR-0006). A
+thread, so a busy event loop never delays a reading.
+
 Readiness: every heartbeat_interval the consumer asks each slot's executor
 `ready` (its latest self-test). Only ready slots get work, and the heartbeat
 is refreshed only while at least one slot is ready. A slot whose executor
@@ -25,8 +29,10 @@ import dataclasses
 import json
 import logging
 import signal
+import threading
 import time
 
+import host_clock
 from config import WorkerConfig
 from models import ExecutionRequest, RejectedEntry
 from redis_io import RedisTransport
@@ -91,6 +97,10 @@ class Consumer:
         logger.info("Consumer starting (slots=%d, consumer=%s)",
                     len(self._free_slots), self.config.redis.consumer_name)
         self.transport.ensure_group()
+        clock_stop = threading.Event()
+        for path in self.config.executor_sockets:
+            threading.Thread(target=host_clock.serve, args=(path, clock_stop),
+                             name=f"clock {path}", daemon=True).start()
 
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -134,6 +144,7 @@ class Consumer:
                 await asyncio.sleep(min(2 ** consecutive_errors, 32))   # 2,4,8,16,32s
 
         await self._drain()
+        clock_stop.set()
         self.transport.close()
 
     async def _handle_job(self, job: ExecutionRequest, slot: str) -> None:

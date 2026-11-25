@@ -120,6 +120,24 @@ async def until(condition, timeout=10.0):
         await asyncio.sleep(0.02)
 
 
+class TestHostClock(ConsumerCase):
+    async def test_each_slot_gets_a_clock_connection_that_reopens_after_a_drop(self):
+        stub = self.stubs[0]
+        await until(lambda: stub.clocks)
+        self.assertIsInstance(await stub.read_clock(), int)
+        self.assertIsInstance(await stub.read_clock(), int)
+        stub.drop_clock()
+        await until(lambda: len(stub.clocks) == 2)
+        self.assertIsInstance(await stub.read_clock(), int)
+
+    async def test_a_line_that_is_not_a_single_newline_closes_it(self):
+        stub = self.stubs[0]
+        await until(lambda: stub.clocks)
+        self.assertEqual(await stub.send_clock(b'{"method": "run_job"}\n'), b"")
+        await until(lambda: len(stub.clocks) == 2)      # and a new one opens
+        self.assertIsInstance(await stub.read_clock(), int)
+
+
 class TestPublishing(ConsumerCase):
     async def test_a_job_is_run_on_the_executor_and_published_completed(self):
         self.submit(job_body("job-ok"))

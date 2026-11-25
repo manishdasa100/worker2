@@ -43,10 +43,11 @@ before, apart from the additive fields and the `worker_type` rename below.
 Consumer, on the host (holds the Redis credentials, no judging code):
 main.py        startup: config, validation, logging
 consumer.py    async loop: readiness, free-slot reads, run_job to executors, liveness, keep-alive, draining
+host_clock.py  serves each executor its slot's host clock over a clock connection (ADR-0006)
 redis_io.py    ALL Redis: consume / ack / touch / beat / publish (at-least-once, 3-delivery limit)
 
 Executor, one per slot in a runsc container (Dockerfile; no secrets, no network):
-executor.py    answers run_job on its unix socket, one job at a time
+executor.py    answers run_job and ready on its unix socket, one job at a time; reads the host clock
 judge.py       verdict pipeline: compile (sandboxed) -> run tests -> classify
 calibrate.py   CALIBRATE: measure reference + slow/hog gap verification
 sandbox.py     nsjail wrapper; run + compile profiles; CPU-ms TLE, cgroup metrics
@@ -59,6 +60,21 @@ tools/         profile_syscalls.py: strace the toolchains to re-check the seccom
 
 Separation of concerns is the structural change from worker1: transport,
 judging, and sandboxing no longer bleed into each other.
+
+**The host clock** (ADR-0006) is the host kernel's count of the CPU time a
+slot's sandboxed processes use. The executor can't read it from inside gVisor,
+so the consumer serves it. For each slot, a consumer thread opens a **clock
+connection** to the executor's socket (`{"method": "clock"}`) and keeps it
+open, reopening it after a drop. The executor sends an empty line whenever it
+wants a reading, and the consumer answers `{"cpu_ns": <count>}`. The count is
+`usage_usec` in the `cpu.stat` of the slot container's host cgroup, less the
+on-CPU time (`/proc/<pid>/task/*/schedstat`) of gVisor's own processes in it:
+the Sentry, the gofer and fd-parking, the processes whose parent is outside the
+cgroup. The consumer finds the cgroup without Docker access, from the socket's
+peer: `SO_PEERCRED` gives runsc's gofer, and its `/proc/<pid>/cgroup` gives the
+scope. Without a working clock connection the executor isn't ready (the
+`host_clock` check, taken on every `ready` and before every job), and a job that
+loses the clock mid-run is a worker failure.
 
 ## Security model (defense in depth)
 
@@ -82,6 +98,15 @@ Each slot's executor is pinned to its own core; core 0 stays with the consumer.
 | rlimits | every one set per phase; run-phase stack = memory limit, so deep recursion works |
 | Syscalls (user code) | seccomp allowlist `sandbox/run.kafel`: unlisted → `ENOSYS`, dangerous (ptrace, mount, unshare, bpf, ...) → killed, threads only (`fork` → `EAGAIN`), no sockets, `ioctl` allowlist on all 64 bits |
 | Syscalls (compiler) | `sandbox/compile.kafel`: the same, plus process creation (never new namespaces) for `cc1`/`as`/`ld` |
+
+**The clock connection carries no authority.** The consumer only answers
+empty lines with a number it reads on the host. Anything else closes the
+connection, and the consumer never runs or parses what the executor sends. A
+reading tells the executor nothing it didn't have already: its own CPU time. A
+compromised executor could ask for readings as fast as it likes. Each one
+costs the consumer's thread a few reads in `/proc` and `/sys`, and a
+compromised executor already decides its own verdicts. The consumer refuses
+to serve a slot whose cgroup it can't read.
 
 **Biggest fix over worker1:** worker1 compiled on the host, so a submission's
 `#include "/host/path"` leaked file contents through compiler diagnostics.
@@ -149,12 +174,13 @@ cp .env.example .env.dev    # Redis + EXECUTOR_SOCKETS
 
 ```bash
 # fast, no Redis, no containers
-.venv/bin/python -m unittest tests.test_contract tests.test_read_loop
+.venv/bin/python -m unittest tests.test_contract tests.test_read_loop tests.test_host_clock
 
 # Seam B: the consumer against real Redis (.env.dev) and stub executors
 .venv/bin/python -m unittest tests.test_consumer
 
-# Seam A: builds the image, starts an executor under runsc-executor, talks to its socket
+# Seam A: builds the image, starts an executor under runsc-executor, talks to its socket,
+# and serves it the host clock with the consumer's code
 .venv/bin/python -m unittest tests.test_executor tests.test_adversarial tests.test_selftest
 
 # Seam A, two slots pinned to cores 1 and 2 (needs 3 cores): concurrency and timing fairness
