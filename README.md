@@ -19,9 +19,10 @@ before, apart from the additive fields and the `worker_type` rename below.
   per test case, 48 MiB of input plus expected output) or with an unknown
   checker is published `FAILED` with an `error` naming the cap; nothing is clamped.
 - **Test outcomes** (in `test_results` / `failed_testcase`): each carries
-  `cpu_ms`, and each that failed on an error or a limit a `reason` (`exit code 1`,
+  `time_ms`, the judged time (ADR-0006: the host clock over its jail, less an
+  empty jail's), and each that failed on an error or a limit a `reason` (`exit code 1`,
   `exit code 1: IndexError`, `signal SIGABRT: std::out_of_range`, `signal SIGSEGV`,
-  `forbidden syscall`, `cpu time limit exceeded`,
+  `forbidden syscall`, `cpu time limit exceeded`, `wall time limit exceeded`,
   `no answer written`, `answer limit exceeded`, ...). `actual_output` is the
   answer as written, possibly several lines; `std_output` is everything printed.
 - **Results**: XADD'd to `stream:execution-results`. Entry field `body` = JSON
@@ -50,7 +51,7 @@ Executor, one per slot in a runsc container (Dockerfile; no secrets, no network)
 executor.py    answers run_job and ready on its unix socket, one job at a time; reads the host clock
 judge.py       verdict pipeline: compile (sandboxed) -> run tests -> classify
 calibrate.py   CALIBRATE: measure reference + slow/hog gap verification
-sandbox.py     nsjail wrapper; run + compile profiles; CPU-ms TLE, cgroup metrics
+sandbox.py     nsjail wrapper; run + compile profiles; TLE on the judged time, cgroup metrics
 cgroups.py     per-jail cgroups on runsc's v1 cgroupfs
 languages/     declarative handlers (write_files / compile_commands / run_command)
 sandbox/       run.cfg + compile.cfg (jail profiles), run.kafel + compile.kafel (seccomp), the jails' passwd + group
@@ -91,7 +92,7 @@ Each slot's executor is pinned to its own core; core 0 stays with the consumer.
 | Workspace | a fresh tmpfs per job, 64 MB and 1024 inodes, unmounted afterwards: compiles can't fill the disk and nothing reaches the next job |
 | No network | empty net namespace |
 | No privileges | user namespace, `no_new_privs`, all caps dropped |
-| CPU / TLE | executor watchdog polls the jail cgroup every 10 ms and kills past the CPU limit or a wall limit of 2 × CPU + 1 s; nsjail rlimits a second above as backstop |
+| CPU / TLE | executor watchdog reads the host clock every 10 ms and kills when the judged time passes the limit (`cpu time limit exceeded`), or at a wall limit of 2 × limit + 1 s for programs that block (`wall time limit exceeded`); compiles are limited on gVisor's CPU count; nsjail rlimits a second above as backstop |
 | Memory / MLE | executor polls the jail cgroup's usage and kills past the limit (gVisor accounts memory but does not enforce it) |
 | Processes / fork bombs | cgroup `pids.max` + `rlimit_nproc` |
 | Output / disk | output cap + `rlimit_fsize`; a jail's `/tmp` counts against its memory |

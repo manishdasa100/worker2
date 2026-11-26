@@ -6,9 +6,10 @@ they held. Ported from judgebox's internal/judge/selftest.go.
     report["ready"]    # True only if every check passed or is not applicable
 
 Four parts, all through the same NsjailSandbox that judges jobs:
-  1. overhead   an empty jail's CPU and memory (an idle probe jailed, less the
-                same probe bare), set on the sandbox so every later reading
-                excludes it
+  1. overhead   an empty jail's host-clock time, CPU and memory (an idle probe
+                jailed, less the same probe bare), set on the sandbox so every
+                later reading excludes it. The executor waits for the host clock
+                before it starts a self-test.
   2. resources  memory, CPU (and how fast the kill lands), wall, pids, output
   3. surface    the run and compile phases' seccomp policies, filesystem and
                 identity. A probe that passes by exiting 0 first runs
@@ -42,7 +43,7 @@ CONTROL_TIMEOUT_S = 10
 TIME_LIMIT_MS = 2000
 MEMORY_LIMIT_MB = 64
 CPU_PROBE_LIMIT_MS = 300
-CPU_KILL_LATENCY_MS = 600     # the spin must be dead by twice its limit
+CPU_KILL_LATENCY_MS = 100     # how far past its limit the spin's judged time may get
 NOOP_IDLE_MS = 100            # long enough for the 10 ms memory poll to see an empty jail
 
 # Probes the policy must kill (SIGSYS), in both phases: judgebox's two, then a
@@ -121,6 +122,7 @@ async def self_test(judge) -> dict:
 
 async def _checks(judge, checks) -> dict:
     sandbox = judge.sandbox
+    clock = sandbox.clock
     controls = {}
 
     def add(name, ok, detail=""):
@@ -141,9 +143,10 @@ async def _checks(judge, checks) -> dict:
         return controls[probe]
 
     async def unjailed(*args):
-        """The probe outside any jail, in a cgroup of its own: (cpu_ms, peak memory bytes)."""
+        """The probe outside any jail, in a cgroup of its own: (cpu_ms, host-clock ms, peak memory bytes)."""
         cgroup = JailCgroup.create(pids_max=RUN_PIDS_MAX)
         try:
+            started_ns = await clock.read_ns()
             process = await asyncio.create_subprocess_exec(
                 PROBE, *args, cwd="/tmp", env={"GOMAXPROCS": "1"}, preexec_fn=cgroup.join,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
@@ -151,7 +154,7 @@ async def _checks(judge, checks) -> dict:
             while process.returncode is None:
                 peak = max(peak, cgroup.memory_bytes())
                 await asyncio.sleep(WATCHDOG_POLL_S)
-            return cgroup.cpu_time_ms(), peak
+            return cgroup.cpu_time_ms(), (await clock.read_ns() - started_ns) // 1_000_000, peak
         finally:
             cgroup.remove()
 
@@ -165,30 +168,30 @@ async def _checks(judge, checks) -> dict:
                                          time_limit_ms=time_limit_ms, memory_limit=memory_limit)
 
         # 1. Overhead: the best of five idle probes in a jail, less the best of five
-        # bare in a cgroup of their own. (judgebox subtracts the probe's own rusage,
-        # but under gVisor rusage and the cgroup don't count alike.)
-        sandbox.overhead_cpu_ms = sandbox.overhead_memory_bytes = 0
+        # bare in a cgroup of their own, for each measure. (judgebox subtracts the
+        # probe's own rusage, but under gVisor rusage and the cgroup don't count alike.)
+        sandbox.overhead_cpu_ms = sandbox.overhead_time_ms = sandbox.overhead_memory_bytes = 0
         jailed, bare = [], []
         for _ in range(5):
             r = await run("noop", str(NOOP_IDLE_MS))
             if r.exit_code != 0 or r.setup_failed:
                 add("overhead", False, f"noop probe failed: {describe(r)}")
                 return None
-            jailed.append((r.cpu_ms, r.peak_memory_bytes))
+            jailed.append((r.cpu_ms, r.time_ms, r.peak_memory_bytes))
             bare.append(await unjailed("noop", str(NOOP_IDLE_MS)))
-        cpu_ms = max(0, min(c for c, _ in jailed) - min(c for c, _ in bare))
-        used = max(0, min(m for _, m in jailed) - min(m for _, m in bare))
-        sandbox.overhead_cpu_ms, sandbox.overhead_memory_bytes = cpu_ms, used
-        overhead = {"cpu_ms": cpu_ms, "memory_kb": used // 1024}
-        add("overhead", True, f"empty jail: {cpu_ms} ms CPU, {used // 1024} KiB")
+        cpu_ms, time_ms, used = (max(0, min(j[i] for j in jailed) - min(b[i] for b in bare)) for i in range(3))
+        sandbox.overhead_cpu_ms, sandbox.overhead_time_ms, sandbox.overhead_memory_bytes = cpu_ms, time_ms, used
+        overhead = {"cpu_ms": cpu_ms, "time_ms": time_ms, "memory_kb": used // 1024}
+        add("overhead", True, f"empty jail: {time_ms} ms on the host clock, {cpu_ms} ms gVisor CPU, "
+                              f"{used // 1024} KiB")
 
         # 2. Resources (run phase).
         r = await run("alloc", "256")
         add("memory_limit", r.oom_killed, describe(r))
         r = await run("spin", time_limit_ms=CPU_PROBE_LIMIT_MS)
         add("cpu_time_limit", r.time_limit_hit == "cpu", describe(r))
-        add("cpu_kill_latency", r.cpu_ms <= CPU_KILL_LATENCY_MS,
-            f"killed after {r.cpu_ms} ms CPU (limit {CPU_PROBE_LIMIT_MS} ms)")
+        add("cpu_kill_latency", r.time_ms <= CPU_PROBE_LIMIT_MS + CPU_KILL_LATENCY_MS,
+            f"killed at {r.time_ms} ms judged time (limit {CPU_PROBE_LIMIT_MS} ms)")
         r = await run("sleep", time_limit_ms=CPU_PROBE_LIMIT_MS)
         add("wall_time_limit", r.time_limit_hit == "wall", describe(r))
         # Exit 1 only if every thread was created; stopped by the limit, Go exits 2.
@@ -253,6 +256,6 @@ def describe(r) -> str:
             facts.append(flag)
     if r.time_limit_hit:
         facts.append(f"{r.time_limit_hit} time limit")
-    facts.append(f"cpu={r.cpu_ms}ms")
+    facts.append(f"time={r.time_ms}ms")
     out = "".join(ch for ch in (r.stdout.strip() or r.stderr.strip())[-200:] if ch.isprintable())
     return " ".join(facts) + (f": {out}" if out else "")

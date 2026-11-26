@@ -91,7 +91,7 @@ class TestCaseResult:
     memory_mb: int = 0
     error_message: Optional[str] = None
     reason: Optional[str] = None           # Error or limit that failed it: "exit code 1", ...; None for a plain mismatch
-    cpu_ms: int = 0
+    time_ms: int = 0                       # The judged time: the host clock over the jail, less an empty jail's
 
 
 @dataclass

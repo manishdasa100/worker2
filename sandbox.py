@@ -22,12 +22,15 @@ job's workspace(): a fresh tmpfs, size- and inode-capped, so a compile can't
 fill the disk and nothing a job writes reaches the next one.
 
 Runs as root inside the executor's runsc container (ADR-0003). nsjail joins a
-fresh per-jail cgroup before exec; while it runs, a watchdog polls the cgroup
-and kills the jail past its CPU limit, its wall limit (2 x CPU + 1 s) or its
-memory limit (gVisor accounts memory but does not enforce it), tracking the
-memory peak. nsjail's rlimit_cpu and time_limit sit a second above the watchdog
-as backstops. Every reading has an empty jail's own cost (overhead_*, measured
-by the containment self-test) taken off first. The jail runs as JAIL_USER, mapped to the slot's host uid
+fresh per-jail cgroup before exec; while it runs, a watchdog polls about every
+10 ms and kills the jail past its time limit, its wall limit (2 x limit + 1 s)
+or its memory limit (gVisor accounts memory but does not enforce it), tracking
+the memory peak. The run phase's time limit is on the judged time (ADR-0006):
+the host clock (`clock`, executor.HostClock) over the jail. The compile phase's,
+which only stops compile bombs, is on gVisor's CPU count. nsjail's rlimit_cpu
+and time_limit sit a second above the watchdog as backstops. Every reading has
+an empty jail's own cost (overhead_*, measured by the containment self-test)
+taken off first. The jail runs as JAIL_USER, mapped to the slot's host uid
 (SandboxConfig.jail_uid), which owns nothing.
 """
 import asyncio
@@ -110,9 +113,9 @@ class SandboxResult:
     stderr: str
     nsjail_log: str
     exit_code: int
-    time_limit_hit: Optional[str]  # "cpu" or "wall" when the time limit was hit, else None
+    time_limit_hit: Optional[str]  # "cpu" (time_ms) or "wall" when a time limit was hit, else None
     oom_killed: bool             # memory passed the limit; the jail was killed for it
-    runtime_ms: int              # the driver's own timing if it emitted one, else cpu_ms
+    runtime_ms: int              # the driver's own timing if it emitted one, else time_ms
     signal: Optional[int]
     peak_memory_mb: int = 0
     peak_memory_bytes: int = 0
@@ -121,7 +124,10 @@ class SandboxResult:
     # Raw components (CALIBRATE reports all of them)
     wall_ms: int = 0
     driver_ms: Optional[int] = None
-    cpu_ms: int = 0
+    cpu_ms: int = 0              # gVisor's CPU count
+    # What the time limit is judged on. Run phase: the judged time, the host clock
+    # after the jail less before it, less an empty jail's. Compile phase: cpu_ms.
+    time_ms: int = 0
     answer: Optional[str] = None   # what the driver wrote to the answer file; None if it wrote none
     answer_exceeded: bool = False  # the answer file passed ANSWER_LIMIT_BYTES
 
@@ -130,9 +136,12 @@ class NsjailSandbox:
     def __init__(self, config: SandboxConfig, output_limit_bytes: int):
         self.config = config
         self.output_limit_bytes = output_limit_bytes
+        # The host clock (executor.HostClock): the run phase judges time on it.
+        self.clock = None
         # What an empty jail costs (nsjail and jail setup), measured by the self-test.
         # Subtracted from every reading, so limits and reports are the program's own.
         self.overhead_cpu_ms = 0
+        self.overhead_time_ms = 0
         self.overhead_memory_bytes = 0
 
     # ---- public API ---------------------------------------------------------
@@ -241,11 +250,19 @@ class NsjailSandbox:
         )
         logger.debug("nsjail: %s", " ".join(nsjail_cmd))
 
-        kill_reason = None   # first limit that killed the jail: output, memory, cpu or wall
+        kill_reason = None   # first limit that killed the jail: output, memory, cpu or wall; or clock
         peak_bytes = 0
         memory_bytes = memory_limit * 1024 * 1024
-        base_cpu_ms, base_bytes = self.overhead_cpu_ms, self.overhead_memory_bytes
+        base_cpu_ms, base_time_ms = self.overhead_cpu_ms, self.overhead_time_ms
+        base_bytes = self.overhead_memory_bytes
+        started_ns = 0
         watcher = None
+
+        async def time_used_ms() -> int:
+            """The time so far that the limit holds: the judged time, or gVisor's CPU count when compiling."""
+            if not measure:
+                return run_cgroup.cpu_time_ms() - base_cpu_ms
+            return (await self.clock.read_ns() - started_ns) // 1_000_000 - base_time_ms
 
         def kill_jail(reason):
             nonlocal kill_reason
@@ -258,19 +275,24 @@ class NsjailSandbox:
         async def watchdog():
             # Keeps killing while a limit stays exceeded, so nothing forked mid-kill survives.
             nonlocal peak_bytes
-            while True:
-                used = run_cgroup.memory_bytes() - base_bytes
-                peak_bytes = max(peak_bytes, used)
-                if used > memory_bytes:
-                    kill_jail("memory")
-                elif run_cgroup.cpu_time_ms() - base_cpu_ms > time_limit_ms:
-                    kill_jail("cpu")
-                elif (time.monotonic() - start) * 1000 > wall_limit_ms:
-                    kill_jail("wall")
-                await asyncio.sleep(WATCHDOG_POLL_S)
+            try:
+                while True:
+                    used = run_cgroup.memory_bytes() - base_bytes
+                    peak_bytes = max(peak_bytes, used)
+                    if used > memory_bytes:
+                        kill_jail("memory")
+                    elif await time_used_ms() > time_limit_ms:
+                        kill_jail("cpu")
+                    elif (time.monotonic() - start) * 1000 > wall_limit_ms:
+                        kill_jail("wall")
+                    await asyncio.sleep(WATCHDOG_POLL_S)
+            except ConnectionError:
+                kill_jail("clock")      # nothing to judge the time on: _invoke raises
 
         start = time.monotonic()
         try:
+            if measure:
+                started_ns = await self.clock.read_ns()
             process = await asyncio.create_subprocess_exec(
                 *nsjail_cmd,
                 stdin=asyncio.subprocess.PIPE,
@@ -296,7 +318,10 @@ class NsjailSandbox:
                 self._feed(process.stdin, stdin_data.encode("utf-8")),
                 process.wait()), timeout=outer)
             elapsed_ms = int((time.monotonic() - start) * 1000)
-            watcher.cancel()
+            watcher.cancel()            # a reading it is waiting on still finishes (HostClock)
+            if kill_reason == "clock":
+                raise ConnectionError("the watchdog lost the host clock")
+            time_ms = max(0, await time_used_ms())
 
             with open(log_path, "r", errors="replace") as f:
                 nsjail_log = f.read()
@@ -318,14 +343,14 @@ class NsjailSandbox:
 
             # A watchdog kill decides alone. Otherwise, in the spec's order: nsjail's
             # wall backstop, the rlimit's SIGXCPU, then a program that exited on its
-            # own after slipping past the CPU limit between two polls.
+            # own after slipping past the time limit between two polls.
             if kill_reason in ("cpu", "wall"):
                 time_limit_hit = kill_reason
             elif kill_reason or setup_failed:
                 time_limit_hit = None
             elif "time limit" in nsjail_log.lower():
                 time_limit_hit = "wall"
-            elif signal == SIGXCPU or (signal is None and cpu_ms > time_limit_ms):
+            elif signal == SIGXCPU or (signal is None and time_ms > time_limit_ms):
                 time_limit_hit = "cpu"
             else:
                 time_limit_hit = None
@@ -333,7 +358,7 @@ class NsjailSandbox:
             if driver_ms is not None and 0 <= driver_ms <= elapsed_ms:
                 runtime_ms = driver_ms
             else:
-                runtime_ms = cpu_ms
+                runtime_ms = time_ms
 
             return SandboxResult(
                 stdout=stdout, stderr=stderr, nsjail_log=nsjail_log, exit_code=exit_code,
@@ -341,7 +366,7 @@ class NsjailSandbox:
                 runtime_ms=runtime_ms, signal=signal,
                 peak_memory_mb=math.ceil(peak_bytes / (1024 * 1024)), peak_memory_bytes=peak_bytes,
                 wall_ms=elapsed_ms,
-                driver_ms=driver_ms, cpu_ms=cpu_ms,
+                driver_ms=driver_ms, cpu_ms=cpu_ms, time_ms=time_ms,
                 setup_failed=setup_failed, output_exceeded=kill_reason == "output",
                 answer=None if answer_b is None else answer_b[:ANSWER_LIMIT_BYTES].decode("utf-8", errors="replace"),
                 answer_exceeded=answer_b is not None and len(answer_b) > ANSWER_LIMIT_BYTES,
@@ -357,6 +382,8 @@ class NsjailSandbox:
                 pass
             return SandboxResult("", "Sandbox process timed out (nsjail hung)", "", -1,
                                  None, False, elapsed_ms, None, setup_failed=True)
+        except ConnectionError:
+            raise       # the host clock, not the jail: a worker failure (Executor.respond)
         except (FileNotFoundError, PermissionError, OSError) as e:
             elapsed_ms = int((time.monotonic() - start) * 1000)
             logger.error("Failed to launch nsjail: %s", e)

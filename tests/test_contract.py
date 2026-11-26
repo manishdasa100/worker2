@@ -86,12 +86,12 @@ class TestOutboundPayload(unittest.TestCase):
         self.assertEqual(p, {"job_id": "j1", "status": "FAILED", "worker_type": "GVISOR_WORKER",
                              "error": "retries exhausted"})
 
-    def test_every_test_outcome_carries_cpu_ms_and_an_optional_reason(self):
+    def test_every_test_outcome_carries_time_ms_and_an_optional_reason(self):
         report = ExecutionReport("j1", "python", "RUN_CODE", "TLE", "Time Limit Exceeded", test_results=[
-            TestCaseResult(0, TestStatus.PASSED, cpu_ms=12),
-            TestCaseResult(1, TestStatus.TIMEOUT, cpu_ms=1003, reason="cpu time limit exceeded")])
+            TestCaseResult(0, TestStatus.PASSED, time_ms=12),
+            TestCaseResult(1, TestStatus.TIMEOUT, time_ms=1003, reason="cpu time limit exceeded")])
         outcomes = json.loads(report.to_json())["test_results"]
-        self.assertEqual([(t["cpu_ms"], t["reason"]) for t in outcomes],
+        self.assertEqual([(t["time_ms"], t["reason"]) for t in outcomes],
                          [(12, None), (1003, "cpu time limit exceeded")])
 
 

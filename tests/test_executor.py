@@ -52,6 +52,12 @@ def python_job(user_code, driver_code=F_DRIVER, **kw):
 
 CPP_DRIVER = ('#include <fstream>\n#include "solution.cpp"\nint main() { auto r = f();'
               ' std::ofstream out("/stats/answer.txt"); out << r << \'\\n\'; out.close(); return out.fail(); }\n')
+def cpp_loop(iterations):
+    """A C++ solution that adds up `iterations` numbers and returns 42."""
+    return ("int f() { volatile unsigned long s = 0;"
+            f" for (unsigned long i = 0; i < {iterations}UL; i++) s += i; return s ? 42 : 0; }}\n")
+
+
 JAVA_WRITE = 'java.nio.file.Files.writeString(java.nio.file.Path.of("/stats/answer.txt"), r + "\\n");'
 JAVA_DRIVER = ("public class Main { public static void main(String[] a) throws Exception { int r = Solution.f(); "
                + JAVA_WRITE + " } }\n")
@@ -194,7 +200,7 @@ class TestVerdictMatrix(Verdicts):
                         self.assertIsNone(report["failed_testcase"])
                     else:   # a plain mismatch has no reason, everything else does
                         self.assertEqual(bool(report["failed_testcase"]["reason"]), case != "WA")
-                        self.assertIsInstance(report["failed_testcase"]["cpu_ms"], int)
+                        self.assertIsInstance(report["failed_testcase"]["time_ms"], int)
                     if case == "RE":
                         self.assertEqual(report["failed_testcase"]["reason"], RE_REASONS[language])
 
@@ -267,6 +273,20 @@ class TestCpp(Verdicts):
         self.verdict(executor.run_job(**job("cpp", solution, CPP_DRIVER, memory_limit=128)), "ACC")
 
 
+    def test_finishing_over_the_limit_before_the_watchdog_sees_it_is_time_limit_exceeded(self):
+        # Each reading answered 0.8 s late: the ~40 ms loop has written its answer and
+        # exited before the watchdog's first reading, so only the final one judges it.
+        # A slow box that lets the watchdog kill it first fails on the marker.
+        driver = CPP_DRIVER.replace("return out.fail();", 'std::puts("exited on its own"); return out.fail();')
+        with executor.slow_clock(0.8):
+            report = self.verdict(executor.run_job(**job("cpp", cpp_loop(50_000_000), "#include <cstdio>\n" + driver,
+                                                         time_limit=1)), "TLE")
+        outcome = report["failed_testcase"]
+        self.assertEqual(outcome["reason"], "cpu time limit exceeded")
+        self.assertIn("exited on its own", outcome["std_output"])
+        self.assertGreater(outcome["time_ms"], 1)
+
+
 class TestJava(Verdicts):
     def test_64_mb_of_arrays_fits_a_128_mb_budget(self):
         solution = java_solution("int[][] a = new int[64][];"
@@ -299,7 +319,7 @@ class TestSandboxOverhead(Verdicts):
         report = self.verdict(executor.run_job(**job("c", "int f(void) { return 42; }\n", C_DRIVER)), "ACC")
         self.assertLessEqual(report["memory_mb"], 2, report)   # a static binary's few pages
         self.assertLess(report["memory_mb"] * 1024, overhead["memory_kb"], (report, overhead))
-        self.assertLess(report["runtime_ms"], max(overhead["cpu_ms"], 20), (report, overhead))
+        self.assertLess(report["runtime_ms"], max(overhead["time_ms"], 20), (report, overhead))
 
 
 class TestC(Verdicts):
@@ -409,7 +429,8 @@ class TestPythonVerdicts(Verdicts):
         self.assertIsNone(report["test_results"][0]["reason"])
         self.assertIsNone(report["test_results"][1]["reason"])
         for outcome in report["test_results"]:
-            self.assertIsInstance(outcome["cpu_ms"], int)
+            self.assertIsInstance(outcome["time_ms"], int)
+            self.assertNotIn("cpu_ms", outcome)     # replaced by the judged time
 
     def test_wrong_answer_stops_submit(self):
         report = self.verdict(executor.run_job(**python_job(
@@ -436,27 +457,31 @@ class TestPythonVerdicts(Verdicts):
     def test_cpu_loop_is_time_limit_exceeded(self):
         self.verdict(executor.run_job(**python_job("def f():\n    while True: pass\n")), "TLE")
 
-    def test_cpu_spin_is_killed_soon_after_the_cpu_limit(self):
-        # 200 ms budget x Python's 3 = 600 ms enforced, above the ~400 ms an empty jail's
-        # startup costs, so the kill lands in the loop. No driver timing: runtime is CPU time.
+    def test_cpu_spin_is_killed_within_100_ms_of_the_limit_in_judged_time(self):
+        # 200 ms budget x Python's 3 = 600 ms enforced. No driver timing: runtime is the judged time.
         report = self.verdict(executor.run_job(**python_job(
             "def f():\n    while True: pass\n", time_limit=200)), "TLE")
-        self.assertEqual(report["failed_testcase"]["reason"], "cpu time limit exceeded")
-        self.assertIsNone(report["failed_testcase"]["error_message"])
-        self.assertLessEqual(report["runtime_ms"], 900)   # at most ~300 ms past the limit
+        outcome = report["failed_testcase"]
+        self.assertEqual(outcome["reason"], "cpu time limit exceeded")
+        self.assertIsNone(outcome["error_message"])
+        self.assertGreater(outcome["time_ms"], 600, outcome["time_ms"])
+        self.assertLessEqual(outcome["time_ms"], 700, outcome["time_ms"])
+        self.assertEqual(report["runtime_ms"], outcome["time_ms"])
 
     def test_sleeping_is_a_wall_time_limit(self):
-        # 333 ms x 3 = 999 ms CPU enforced; wall is killed at 2 x 999 + 1000 ms.
+        # 333 ms x 3 = 999 ms enforced; wall is killed at 2 x 999 + 1000 ms.
         started = time.monotonic()
         report = self.verdict(executor.run_job(**python_job(
             "import time\ndef f():\n    time.sleep(30)\n", time_limit=333)), "TLE")
         self.assertLess(time.monotonic() - started, 4)
         self.assertEqual(report["failed_testcase"]["reason"], "wall time limit exceeded")
 
-    def test_finishing_just_under_the_enforced_cpu_limit_is_accepted(self):
-        # 500 ms x 3 = 1500 ms enforced; leave room for interpreter startup.
+    def test_finishing_just_under_the_enforced_limit_is_accepted(self):
+        # 500 ms x 3 = 1500 ms enforced; leave room for interpreter startup. The loop
+        # watches the wall clock: on an idle core the judged time follows it (~0.9x).
         self.verdict(executor.run_job(**python_job(
-            "import time\ndef f():\n    while time.process_time() < 1.2: pass\n    return 42\n",
+            "import time\ndef f():\n    t = time.perf_counter()\n"
+            "    while time.perf_counter() - t < 1.2: pass\n    return 42\n",
             time_limit=500)), "ACC")
 
     def test_runtime_is_the_drivers_own_timing_when_it_emits_one(self):
@@ -464,10 +489,12 @@ class TestPythonVerdicts(Verdicts):
         report = self.verdict(executor.run_job(**python_job("def f():\n    return 42\n", driver)), "ACC")
         self.assertEqual(report["runtime_ms"], 7)
 
-    def test_runtime_without_driver_timing_is_cpu_time_not_wall_time(self):
+    def test_runtime_without_driver_timing_is_the_judged_time_not_wall_time(self):
         report = self.verdict(executor.run_job(**python_job(
-            "import time\ndef f():\n    time.sleep(2)\n    return 42\n")), "ACC")
-        self.assertLess(report["runtime_ms"], 1000)   # startup CPU only; the 2 s sleep isn't counted
+            "import time\ndef f():\n    time.sleep(2)\n    return 42\n", task="RUN_CODE")), "ACC")
+        outcome = report["test_results"][0]
+        self.assertEqual(outcome["runtime_ms"], outcome["time_ms"])
+        self.assertLess(outcome["runtime_ms"], 1000)   # startup only; the 2 s sleep isn't counted
 
     def test_allocating_past_the_limit_is_memory_limit_exceeded(self):
         self.verdict(executor.run_job(**python_job(
@@ -692,6 +719,8 @@ TOOLCHAIN_VERSIONS = {"python": "Python 3.12.", "cpp": "g++-13 (Ubuntu 13.", "c"
 # C, C++ and Rust have none, but a static binary still touches a few pages.
 MEMORY_BASELINES = {"python": 16, "cpp": 2, "java": 192, "c": 2, "go": 8, "javascript": 128, "rust": 2}
 NICE_TIME_LIMITS = (500, 1000, 1500, 2000, 3000, 5000, 8000, 10000, 15000, 20000, 30000)
+# About a second natively on the dev box (2026-11-26), whose speed has varied 3x across weeks.
+ONE_SECOND_LOOP = cpp_loop(1_500_000_000)
 
 
 def calibrate(language, user_code, driver, **kw):
@@ -704,6 +733,8 @@ class TestCalibrate(Verdicts):
         for case in calibration["testcases"]:
             self.assertTrue(case["verified"], case)
             self.assertEqual(len(case["samples"]), CALIBRATE_RUNS, case)
+            for sample in case["samples"]:
+                self.assertTrue({"time_ms", "cpu_ms", "wall_ms"} <= set(sample), sample)
         return calibration["recommendation"]
 
     def test_every_language_recommends_limits_and_names_its_toolchain(self):
@@ -713,9 +744,11 @@ class TestCalibrate(Verdicts):
                 rec = self.recommendation(response)
                 self.assertGreaterEqual(rec["time_limit_ms"], 500, rec)      # the time floor
                 self.assertGreaterEqual(rec["memory_limit_mb"], 64, rec)     # the memory floor
-                # The recommendation is a budget: the reference's own share, in C++ terms.
+                # The recommendation is a budget: the reference's own share, in C++ terms,
+                # in judged time. gVisor's count stays beside it.
                 self.assertGreaterEqual(rec["time_limit_ms"] * rec["time_multiplier"],
-                                        3 * rec["reference_cpu_ms"], rec)
+                                        3 * rec["reference_time_ms"], rec)
+                self.assertIsInstance(rec["reference_cpu_ms"], int)
                 self.assertGreaterEqual(rec["memory_limit_mb"],
                                         2 * (rec["reference_memory_mb"] - rec["memory_baseline_mb"]), rec)
                 self.assertIn(rec["time_limit_ms"], NICE_TIME_LIMITS, rec)
@@ -739,8 +772,9 @@ class TestCalibrate(Verdicts):
                 self.assertEqual(rec["gap_verified"], "both", rec)
                 self.assertTrue(rec["time_gap_ok"], rec)
                 self.assertTrue(rec["memory_gap_ok"], rec)
-                self.assertGreaterEqual(rec["slow_code_cpu_ms"],
+                self.assertGreaterEqual(rec["slow_code_time_ms"],
                                         2 * rec["time_limit_ms"] * rec["time_multiplier"], rec)
+                self.assertIsInstance(rec["slow_code_cpu_ms"], int)
                 self.assertGreaterEqual(rec["hog_code_memory_mb"] - rec["memory_baseline_mb"],
                                         2 * rec["memory_limit_mb"], rec)
                 self.assertEqual(rec["notes"], [])
@@ -781,17 +815,25 @@ class TestCalibrate(Verdicts):
                 self.assertEqual(report["failed_testcase"]["reason"], "no answer written")
                 self.assertNotIn("recommendation", report["calibration"])
 
-    def test_repeated_calibration_measures_the_same_reference_cpu_time(self):
-        # About a second of CPU. gVisor counts CPU in 10 ms ticks and, on the dev box,
-        # one run of 3e9 iterations read anywhere from 750 to 1350 ms; the minimum of five
-        # (the reference) spread 14% over eight calibrations, hence ticket 14's 15%.
-        # By 2026-11-22 the same box ran 3e9 in ~550 ms, at the 500 ms floor, hence 6e9.
-        solution = ("int f() { volatile unsigned long s = 0;"
-                    " for (unsigned long i = 0; i < 6000000000UL; i++) s += i; return s ? 42 : 0; }\n")
-        a, b = (self.recommendation(executor.run_job(**calibrate("cpp", solution, CPP_DRIVER)))["reference_cpu_ms"]
+    def test_repeated_calibration_measures_the_same_reference_judged_time(self):
+        # gVisor's CPU count let the reference (the fastest of five) spread 27% over four
+        # calibrations of this loop (ticket 22); the judged time is held to 10%.
+        a, b = (self.recommendation(executor.run_job(**calibrate("cpp", ONE_SECOND_LOOP, CPP_DRIVER)))["reference_time_ms"]
                 for _ in range(2))
         self.assertGreater(min(a, b), 500, (a, b))
-        self.assertLessEqual(abs(a - b), max(a, b) * 0.15, (a, b))
+        self.assertLessEqual(abs(a - b), max(a, b) * 0.10, (a, b))
+
+    def test_a_cpu_hog_on_the_executors_core_doubles_the_wall_time_but_not_the_judged_time(self):
+        def fastest():
+            samples = self.verdict(executor.run_job(**calibrate("cpp", ONE_SECOND_LOOP, CPP_DRIVER)),
+                                   "ACC")["calibration"]["testcases"][0]["samples"]
+            return min(s["time_ms"] for s in samples), min(s["wall_ms"] for s in samples)
+
+        alone_ms, alone_wall_ms = fastest()
+        with executor.hog():
+            hogged_ms, hogged_wall_ms = fastest()
+        self.assertLessEqual(abs(hogged_ms - alone_ms), alone_ms * 0.10, (alone_ms, hogged_ms))
+        self.assertGreater(hogged_wall_ms, 1.6 * alone_wall_ms, (alone_wall_ms, hogged_wall_ms))
 
 
 class TestWorkerFailures(unittest.TestCase):

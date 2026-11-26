@@ -199,7 +199,7 @@ class Judge:
                         memory_limit=memory_limit, compile_ms=outcome.compile_ms)
 
                 time_limit_ms, memory_limit = self._resolve_limits(request, lang)
-                logger.info("[%s] Limits: cpu %dms, memory %dMB", job_id, time_limit_ms, memory_limit)
+                logger.info("[%s] Limits: time %dms, memory %dMB", job_id, time_limit_ms, memory_limit)
 
                 test_results = await self._run_test_cases(
                     job_id=job_id, command=lang.run_command(memory_limit), code_dir=code_dir,
@@ -279,7 +279,7 @@ class Judge:
         partial_stdout = sandbox_result.stdout[:cap]
         partial_stderr = (sandbox_result.stderr or "")[:cap]
         measured = dict(runtime_ms=sandbox_result.runtime_ms, memory_mb=sandbox_result.peak_memory_mb,
-                        cpu_ms=sandbox_result.cpu_ms)
+                        time_ms=sandbox_result.time_ms)
 
         if sandbox_result.output_exceeded:
             return TestCaseResult(index, TestStatus.OUTPUT_LIMIT, input_data, expected_output,
@@ -302,7 +302,7 @@ class Judge:
             return TestCaseResult(index, TestStatus.ERROR, input_data, expected_output,
                                   stderr=partial_stderr, error_message="Sandbox failed to execute",
                                   reason="jail failed to execute", runtime_ms=sandbox_result.runtime_ms,
-                                  cpu_ms=sandbox_result.cpu_ms)
+                                  time_ms=sandbox_result.time_ms)
 
         if sandbox_result.exit_code != 0:
             stderr = sandbox_result.stderr.strip() if sandbox_result.stderr else ""

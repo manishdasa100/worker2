@@ -19,11 +19,12 @@ connection, except the clock connection.
                               host clock, answered {"cpu_ns": <count>}
 
 `ready` and run_job read the host clock first: without a working clock
-connection the executor is not ready (the `host_clock` check). A job that loses
-it mid-run is a worker failure.
+connection the executor is not ready (the `host_clock` check). The run phase
+judges time on it (sandbox.py). A job that loses it mid-run is a worker failure.
 
 The containment self-test runs at startup and every SELF_TEST_INTERVAL_S, holding
-the same lock as jobs, so it never runs beside one.
+the same lock as jobs, so it never runs beside one. Each waits for the host clock
+first, without the lock.
 
     python3 executor.py      # config from the environment (see Dockerfile)
 """
@@ -50,6 +51,7 @@ MAX_REQUEST_BYTES = 128 * 1024 * 1024
 SELF_TEST_INTERVAL_S = int(os.environ.get("SELF_TEST_INTERVAL_S", 600))
 # The consumer answers from a few files in /proc and /sys, in about a millisecond.
 CLOCK_TIMEOUT_S = 1
+CLOCK_RETRY_S = 0.2
 
 
 class HostClock:
@@ -68,7 +70,14 @@ class HostClock:
         return self._connection is not None and self._connection[1] is writer
 
     async def read_ns(self) -> int:
-        """The slot's host clock in ns. Raises ConnectionError without a clock connection or an answer."""
+        """
+        The slot's host clock in ns. Raises ConnectionError without a clock connection
+        or an answer. A cancelled reading still finishes, so the connection stays in
+        step: the sandbox cancels its watchdog in the middle of one.
+        """
+        return await asyncio.shield(self._read_ns())
+
+    async def _read_ns(self) -> int:
         async with self._lock:
             if self._connection is None:
                 raise ConnectionError("no clock connection")
@@ -86,7 +95,16 @@ class HostClock:
                 raise ConnectionError(f"host clock reading failed: {type(e).__name__}: {e}") from e
             finally:
                 if not answered and self._connection is connection:
-                    self._drop()        # a late answer would be read as the next reading, even after a cancel
+                    self._drop()        # a late answer would be read as the next reading
+
+    async def wait(self) -> None:
+        """Until a reading succeeds."""
+        while True:
+            try:
+                await self.read_ns()
+                return
+            except ConnectionError:
+                await asyncio.sleep(CLOCK_RETRY_S)
 
     def _drop(self) -> None:
         if self._connection is not None:
@@ -98,12 +116,15 @@ class HostClock:
 class Executor:
     def __init__(self, judge: Judge):
         self.judge = judge
-        self.clock = HostClock()
+        self.clock = judge.sandbox.clock = HostClock()
         self._one_job = asyncio.Lock()
         self.report = not_ready("the first self-test has not finished")
 
     async def self_test_forever(self) -> None:
         while True:
+            # The self-test judges time on the host clock, and the consumer may connect
+            # after this socket appears. Without the clock no job runs, so none waits.
+            await self.clock.wait()
             async with self._one_job:
                 self.report = await self_test(self.judge)
             await asyncio.sleep(SELF_TEST_INTERVAL_S)

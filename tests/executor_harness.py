@@ -6,7 +6,9 @@ Seam A: a real executor container under runsc, reached only through its socket.
         executor.ready()                                  # -> the latest self-test report
 
 It serves the executor the host clock with the consumer's own code
-(host_clock.py), as in production; stop_clock() takes it away.
+(host_clock.py), as in production; stop_clock() takes it away, and `with
+executor.slow_clock(s):` answers each reading late. `with executor.hog():`
+keeps the executor's core busy from another container.
 
 Entering waits for the startup self-test and fails unless it passed; pass
 require_ready=False to inspect a failing one. docker_args go to `docker run`;
@@ -16,6 +18,7 @@ Builds the image from this checkout first (cached, so quick when unchanged).
 EXECUTOR_RUNTIME picks the Docker runtime: it must be runsc with
 --host-uds=create, or the socket never appears on the host (ticket 04).
 """
+import contextlib
 import json
 import os
 import shutil
@@ -109,6 +112,49 @@ class ExecutorContainer:
         thread.join(10)         # the executor closes the connection it replaces
         self.clock = None
         return silent
+
+    @contextlib.contextmanager
+    def slow_clock(self, delay_s):
+        """While the block runs, the host clock answers each reading delay_s late."""
+        self.stop_clock().close()
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(self.socket)
+        cgroup = host_clock.peer_cgroup(s)
+        s.sendall(host_clock.CLOCK_REQUEST)
+
+        def answer():
+            with s, s.makefile("rb") as f:
+                try:
+                    while f.readline(2) == b"\n":
+                        time.sleep(delay_s)
+                        s.sendall(json.dumps({"cpu_ns": host_clock.cpu_ns(cgroup)}).encode() + b"\n")
+                except OSError:
+                    pass        # replaced: the executor closed it
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            self.serve_clock()
+            thread.join(10)
+            deadline = time.monotonic() + 30
+            while not self.ready()["ready"]:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("not ready again once the clock was back")
+                time.sleep(0.2)
+
+    @contextlib.contextmanager
+    def hog(self):
+        """A busy loop in a second container (runc), pinned to the executor's core, while the block runs."""
+        hog = subprocess.run(
+            ["docker", "run", "-d", "--rm", "--network=none", f"--cpuset-cpus={self.cpu}",
+             "--entrypoint", "python3", IMAGE, "-c", "while True: pass"],
+            check=True, capture_output=True, text=True).stdout.strip()
+        try:
+            yield
+        finally:
+            subprocess.run(["docker", "rm", "-f", hog], capture_output=True)
 
     def send(self, line: bytes) -> dict:
         """One connection: send `line`, read the one-line JSON response."""

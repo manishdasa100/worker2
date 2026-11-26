@@ -71,8 +71,15 @@ async def in_container() -> None:
     from languages import get_language
     from sandbox import workspace
 
+    class StillClock:
+        """No consumer serves a host clock here. Only memory is measured, so the judged
+        time stays 0 and only the wall limit applies."""
+        async def read_ns(self):
+            return 0
+
     config = load_config(env_file=None)
     judge = Judge(config)
+    judge.sandbox.clock = StillClock()
     with open(config.sandbox.run_config_path) as f:
         run_cfg = f.read()
     cfg_path = "/tmp/run-rlimit-as.cfg"   # a throwaway container
