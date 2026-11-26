@@ -3,7 +3,8 @@
 Executes untrusted user submissions for a LeetCode-style judge and returns
 verdicts. A clean rebuild of `../worker` that keeps the proven execution core
 and closes its security gaps. Same Redis streams, payloads and heartbeat key as
-before, apart from the additive fields and the `worker_type` rename below.
+before, apart from the additive fields, the `worker_type` rename and CALIBRATE's
+time fields below.
 
 ## Contract (the backend depends on it)
 
@@ -37,6 +38,9 @@ before, apart from the additive fields and the `worker_type` rename below.
   published `FAILED` with error `retries exhausted` instead of being run again.
 - **Tasks**: `RUN_CODE` (run all, report each), `SUBMIT_CODE` (stop at first
   fail), `CALIBRATE` (measure a reference solution to derive a problem's limits).
+  CALIBRATE's time fields are judged time (`reference_time_ms`,
+  `slow_code_time_ms`, each sample's `time_ms`); `../worker`'s `reference_cpu_ms`,
+  `slow_code_cpu_ms`, `cpu_ms` and `cpu_ms_stats` are gone.
 
 ## Architecture
 

@@ -7,13 +7,11 @@ slowCode/hogCode were supplied — verifies the derived time/memory limit reject
 the wrong complexity class with a decisive gap.
 
 The recommendation is a budget (CONTEXT.md): the reference's own share, in C++
-terms, in judged time (ADR-0006). gVisor's CPU count is reported beside it
-(reference_cpu_ms, slow_code_cpu_ms) but decides nothing. Measurements include
-the runtime's start-up and footprint, so its time is
-divided by the language's time multiplier and its memory baseline taken off before
-the margins; judging puts both back. The gap checks compare slow/hog code against
-the enforced limits that budget becomes. For C, C++ and Rust (x1, no baseline)
-this is worker1's arithmetic unchanged.
+terms, in judged time (ADR-0006). Measurements include the runtime's start-up and
+footprint, so its time is divided by the language's time multiplier and its
+memory baseline taken off before the margins; judging puts both back. The gap
+checks compare slow/hog code against the enforced limits that budget becomes.
+For C, C++ and Rust (x1, no baseline) this is worker1's arithmetic unchanged.
 
 Uses the Judge's sandbox primitives (run one test, evaluate, compile); slow and
 hog code compile through the sandbox (judge._compile), never on the host.
@@ -107,12 +105,12 @@ class Calibrator:
                 tc = self.judge._evaluate_test_case(i, sr, input_data, expected, lang,
                                                     checker)
                 entry["samples"].append({"run": run_no, "runtime_ms": sr.runtime_ms, "driver_ms": sr.driver_ms,
-                                         "wall_ms": sr.wall_ms, "cpu_ms": sr.cpu_ms, "time_ms": sr.time_ms,
+                                         "wall_ms": sr.wall_ms, "time_ms": sr.time_ms,
                                          "memory_mb": sr.peak_memory_mb})
                 if tc.status != TestStatus.PASSED:
                     return entries, tc
             entry["verified"] = True
-            for metric in ("runtime_ms", "cpu_ms", "time_ms", "memory_mb"):
+            for metric in ("runtime_ms", "time_ms", "memory_mb"):
                 values = [s[metric] for s in entry["samples"]]
                 entry[f"{metric}_stats"] = {"min": min(values), "median": statistics.median(values), "max": max(values)}
         return entries, None
@@ -120,7 +118,6 @@ class Calibrator:
     async def _recommend_limits(self, request, lang, code_dir, verified_entries, memory_limit, runs):
         cfg = self.config.execution
         t_ref = fastest(verified_entries, "time_ms")
-        cpu_ref = fastest(verified_entries, "cpu_ms")
         mem_ref = max((e["memory_mb_stats"]["max"] for e in verified_entries), default=0)
         own_time = t_ref / lang.time_multiplier
         own_memory = max(0, mem_ref - lang.memory_baseline_mb)
@@ -128,12 +125,12 @@ class Calibrator:
         time_ms = self._round_up_nice(raw_time)
         memory_mb = max(cfg.calibration_memory_floor_mb, int(cfg.calibration_memory_margin * own_memory))
 
-        rec = {"reference_time_ms": t_ref, "reference_cpu_ms": cpu_ref, "reference_memory_mb": mem_ref,
+        rec = {"reference_time_ms": t_ref, "reference_memory_mb": mem_ref,
                "time_multiplier": lang.time_multiplier, "memory_baseline_mb": lang.memory_baseline_mb,
                "time_margin": cfg.calibration_time_margin, "memory_margin": cfg.calibration_memory_margin,
                "time_limit_ms": time_ms, "memory_limit_mb": memory_mb,
                "gap_verified": None, "time_gap_ok": None, "memory_gap_ok": None,
-               "slow_code_time_ms": None, "slow_code_cpu_ms": None, "hog_code_memory_mb": None, "notes": []}
+               "slow_code_time_ms": None, "hog_code_memory_mb": None, "notes": []}
 
         performed = []
         if request.slow_code:
@@ -158,7 +155,6 @@ class Calibrator:
         if entries is None:
             return
         slow_time = rec["slow_code_time_ms"] = fastest(entries, "time_ms")
-        rec["slow_code_cpu_ms"] = fastest(entries, "cpu_ms")
         rec["time_gap_ok"] = slow_time >= 2 * time_ms
         if not rec["time_gap_ok"]:
             rec["notes"].append(f"Time gap too small: slow took {slow_time}ms judged time vs 2x the enforced limit "

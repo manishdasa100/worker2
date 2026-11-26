@@ -734,7 +734,8 @@ class TestCalibrate(Verdicts):
             self.assertTrue(case["verified"], case)
             self.assertEqual(len(case["samples"]), CALIBRATE_RUNS, case)
             for sample in case["samples"]:
-                self.assertTrue({"time_ms", "cpu_ms", "wall_ms"} <= set(sample), sample)
+                self.assertTrue({"time_ms", "wall_ms"} <= set(sample), sample)
+                self.assertNotIn("cpu_ms", sample)      # gVisor's count: decides nothing
         return calibration["recommendation"]
 
     def test_every_language_recommends_limits_and_names_its_toolchain(self):
@@ -745,10 +746,9 @@ class TestCalibrate(Verdicts):
                 self.assertGreaterEqual(rec["time_limit_ms"], 500, rec)      # the time floor
                 self.assertGreaterEqual(rec["memory_limit_mb"], 64, rec)     # the memory floor
                 # The recommendation is a budget: the reference's own share, in C++ terms,
-                # in judged time. gVisor's count stays beside it.
+                # in judged time.
                 self.assertGreaterEqual(rec["time_limit_ms"] * rec["time_multiplier"],
                                         3 * rec["reference_time_ms"], rec)
-                self.assertIsInstance(rec["reference_cpu_ms"], int)
                 self.assertGreaterEqual(rec["memory_limit_mb"],
                                         2 * (rec["reference_memory_mb"] - rec["memory_baseline_mb"]), rec)
                 self.assertIn(rec["time_limit_ms"], NICE_TIME_LIMITS, rec)
@@ -774,7 +774,6 @@ class TestCalibrate(Verdicts):
                 self.assertTrue(rec["memory_gap_ok"], rec)
                 self.assertGreaterEqual(rec["slow_code_time_ms"],
                                         2 * rec["time_limit_ms"] * rec["time_multiplier"], rec)
-                self.assertIsInstance(rec["slow_code_cpu_ms"], int)
                 self.assertGreaterEqual(rec["hog_code_memory_mb"] - rec["memory_baseline_mb"],
                                         2 * rec["memory_limit_mb"], rec)
                 self.assertEqual(rec["notes"], [])
