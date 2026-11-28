@@ -1,8 +1,13 @@
 """
 Seam A: jobs judged by a real executor container under runsc.
     .venv/bin/python -m unittest tests.test_executor -v   (needs Docker; see executor_harness)
+
+Two places reach past the socket, as the spec allows (ticket 29): TestHungNsjail
+stops nsjail from inside the container and lists what is left there, and
+TestNsjailBackstops runs nsjail directly, since the watchdog always acts first.
 """
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -286,6 +291,15 @@ class TestCpp(Verdicts):
         self.assertIn("exited on its own", outcome["std_output"])
         self.assertGreater(outcome["time_ms"], 1)
 
+    def test_a_signal_after_the_limit_is_still_time_limit_exceeded(self):
+        # As above, but the program then dies by a signal: the judged time decides, not
+        # the signal (as when nsjail's rlimit_cpu ends a run with SIGKILL).
+        driver = CPP_DRIVER.replace("return out.fail();", "out.close(); std::abort();")
+        with executor.slow_clock(0.8):
+            report = self.verdict(executor.run_job(**job("cpp", cpp_loop(50_000_000), "#include <cstdlib>\n" + driver,
+                                                         time_limit=1)), "TLE")
+        self.assertEqual(report["failed_testcase"]["reason"], "cpu time limit exceeded")
+
 
 class TestJava(Verdicts):
     def test_64_mb_of_arrays_fits_a_128_mb_budget(self):
@@ -521,6 +535,94 @@ class TestPythonVerdicts(Verdicts):
     def test_stderr_flood_is_output_limit_exceeded(self):
         self.verdict(executor.run_job(**python_job(
             "import sys\ndef f():\n    while True: sys.stderr.write('e' * 65536)\n")), "OLE")
+
+
+def in_executor(script) -> str:
+    """Run a Python script in the executor's container, beside the executor; its stdout."""
+    return subprocess.run(["docker", "exec", executor.container, "python3", "-c", script],
+                          check=True, capture_output=True, text=True, timeout=120).stdout
+
+
+# SIGSTOP the first run-phase nsjail to start. nsjail is not PID 1, so the signal works.
+STOP_RUN_NSJAIL = r'''
+import os, signal, time
+deadline = time.monotonic() + 60
+while time.monotonic() < deadline:
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+        if argv[0].endswith(b"nsjail") and b"/opt/executor/sandbox/run.cfg" in argv:
+            os.kill(int(pid), signal.SIGSTOP)
+            raise SystemExit(0)
+    time.sleep(0.01)
+raise SystemExit("no run-phase nsjail started")
+'''
+
+# Every process but init (PID 1), the executor and what docker exec started (parent 0).
+LIST_JAIL_PROCESSES = r'''
+import os
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            state, ppid = f.read().rsplit(")", 1)[1].split()[:2]
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmdline = f.read().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        continue
+    if pid != "1" and ppid != "0" and cmdline != "python3 -u executor.py ":
+        print(pid, state, cmdline)
+'''
+
+
+class TestHungNsjail(Verdicts):
+    def test_a_hung_nsjail_is_killed_with_its_jail_and_the_slot_judges_the_next_job(self):
+        stopper = subprocess.Popen(["docker", "exec", executor.container, "python3", "-c", STOP_RUN_NSJAIL])
+        # 333 ms x 3 = 999 ms enforced. The watchdog kills the sleep at the wall limit (3 s), but
+        # the stopped nsjail never reaps it: the outer timeout, 10 s above nsjail's 4 s, ends the run.
+        started = time.monotonic()
+        response = executor.run_job(**python_job("import time\ndef f():\n    time.sleep(60)\n", time_limit=333))
+        self.assertEqual(stopper.wait(10), 0)
+        self.assertEqual(response["status"], "FAILED", response)
+        self.assertIn("nsjail hung past the 14 s outer timeout", response["error"])
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(in_executor(LIST_JAIL_PROCESSES), "")
+        self.verdict(executor.run_job(**python_job("def f():\n    return 42\n")), "ACC")
+    # Untested: nsjail still alive 5 s after the outer timeout's SIGKILL raises, a worker failure.
+    # Nothing from outside can make a process survive SIGKILL.
+
+
+# nsjail with the run profile, alone: no executor, no watchdog, the probe as the program.
+NSJAIL = ["nsjail", "--config", "/opt/executor/sandbox/run.cfg", "--user", "1000:61001:1", "--group", "1000:61001:1",
+          "--bindmount_ro", "/usr/local/bin/probe", "--env", "GOMAXPROCS=1", "--bindmount_ro", "/tmp:/code"]
+
+
+def nsjail_log(*flags, probe):
+    """Run `probe` under nsjail's run profile with `flags`, in the executor's container; nsjail's log."""
+    return subprocess.run(["docker", "exec", executor.container, *NSJAIL, *flags, "--", "/usr/local/bin/probe", probe],
+                          capture_output=True, text=True, timeout=60).stderr
+
+
+class TestNsjailBackstops(unittest.TestCase):
+    """
+    nsjail's own limits, run directly: through every public seam the watchdog acts
+    first (the spec's one exception to testing only through seams). Each checks
+    what the classification reads in nsjail's log.
+    """
+
+    def test_rlimit_cpu_ends_a_spin_with_sigkill_and_no_time_limit_line(self):
+        # SIGKILL, not SIGXCPU: nsjail sets the soft and hard limits alike. Only the
+        # judged time can tell this from a program's own SIGKILL.
+        log = nsjail_log("--rlimit_cpu", "1", "--time_limit", "30", probe="spin")
+        self.assertIn("terminated with signal: SIGKILL (9)", log)
+        self.assertNotIn("time limit", log.lower())
+
+    def test_time_limit_ends_a_sleep_with_a_time_limit_line(self):
+        log = nsjail_log("--rlimit_cpu", "30", "--time_limit", "1", probe="sleep")
+        self.assertIn("run time >= time limit", log)     # the classification reads "time limit"
+        self.assertIn("terminated with signal: SIGKILL (9)", log)
 
 
 # Drivers whose answer is their input, with debug output printed around it.

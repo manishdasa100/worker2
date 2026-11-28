@@ -9,7 +9,7 @@ the host).
 
 Grouped into four dataclasses:
     RedisConfig     — stream transport + liveness heartbeat (the backend contract)
-    SandboxConfig   — nsjail binary, the run/compile jail profiles, timing backstop
+    SandboxConfig   — nsjail binary, the run/compile jail profiles, the slot's jail uid
     ExecutionConfig — limits, fairness caps, calibration, compile budgets
     WorkerConfig    — top-level container, plus the consumer's executor sockets
 

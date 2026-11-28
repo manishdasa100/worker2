@@ -72,9 +72,10 @@ RUN cd /opt/rust && rm -rf share etc libexec bin/rust-gdb bin/rust-gdbgui bin/ru
 FROM ubuntu:24.04
 # Toolchains, pinned by major version through the 24.04 package names: Python 3.12
 # (python3), GCC 13 for C and C++ (g++-13 brings gcc-13 and the static libc and
-# libstdc++), Java 21.
+# libstdc++), Java 21. tini is PID 1 (29): it reaps a jail's program that outlives
+# its nsjail, which the executor, PID 1 without it, never would.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3 g++-13 openjdk-21-jdk-headless libnl-route-3-200 libprotobuf32t64 \
+        python3 g++-13 openjdk-21-jdk-headless libnl-route-3-200 libprotobuf32t64 tini \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=nsjail /nsjail/nsjail /usr/local/bin/nsjail
 # Only what a job's compile needs: the compiler, the linker and the prebuilt standard library.
@@ -95,4 +96,5 @@ ENV NSJAIL_PATH=/usr/local/bin/nsjail \
     NSJAIL_COMPILE_CONFIG_PATH=/opt/executor/sandbox/compile.cfg \
     EXECUTOR_SOCKET=/run/executor/executor.sock
 
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python3", "-u", "executor.py"]
