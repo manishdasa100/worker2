@@ -39,10 +39,11 @@ def failing(report):
 
 class ExecutorCase(unittest.TestCase):
     docker_args = ()
+    require_ready = False
 
     @classmethod
     def setUpClass(cls):
-        cls.executor = ExecutorContainer(docker_args=cls.docker_args, require_ready=False).__enter__()
+        cls.executor = ExecutorContainer(docker_args=cls.docker_args, require_ready=cls.require_ready).__enter__()
 
     @classmethod
     def tearDownClass(cls):
@@ -84,13 +85,16 @@ class TestHealthyExecutor(ExecutorCase):
 
 class TestHostClock(ExecutorCase):
     """The harness serves the clock with the consumer's code; these tests take it away."""
+    # A container that is not ready for another reason (cpu_kill_latency on a slow dev box)
+    # would make every test here fail. This makes it one setUpClass error that names the check.
+    require_ready = True
 
     def tearDown(self):
         if self.executor.clock is None:
             self.executor.serve_clock()
         deadline = time.monotonic() + 30
-        while not self.executor.ready()["ready"]:
-            self.assertLess(time.monotonic(), deadline, "not ready again once the clock is back")
+        while not (report := self.executor.ready())["ready"]:
+            self.assertLess(time.monotonic(), deadline, f"not ready again once the clock is back: {failing(report)}")
             time.sleep(0.5)
 
     def test_a_clock_that_does_not_answer_or_is_gone_makes_the_executor_not_ready(self):

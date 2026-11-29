@@ -919,9 +919,12 @@ class TestCalibrate(Verdicts):
     def test_repeated_calibration_measures_the_same_reference_judged_time(self):
         # gVisor's CPU count let the reference (the fastest of five) spread 27% over four
         # calibrations of this loop (ticket 22); the judged time is held to 10%.
+        # The floor only shows that the loop ran. The host clock reads in ms, so the run needs
+        # no set length (gVisor's 10 ms ticks did). It is half the dev box's fastest, 406 ms,
+        # because the box's speed drifts: 406, then 580-720, then 420-440 ms in one session.
         a, b = (self.recommendation(executor.run_job(**calibrate("cpp", ONE_SECOND_LOOP, CPP_DRIVER)))["reference_time_ms"]
                 for _ in range(2))
-        self.assertGreater(min(a, b), 500, (a, b))
+        self.assertGreater(min(a, b), 200, (a, b))
         self.assertLessEqual(abs(a - b), max(a, b) * 0.10, (a, b))
 
     def test_a_cpu_hog_on_the_executors_core_doubles_the_wall_time_but_not_the_judged_time(self):
