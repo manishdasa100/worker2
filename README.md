@@ -96,7 +96,7 @@ Each slot's executor is pinned to its own core; core 0 stays with the consumer.
 | Workspace | a fresh tmpfs per job, 64 MB and 1024 inodes, unmounted afterwards: compiles can't fill the disk and nothing reaches the next job |
 | No network | empty net namespace |
 | No privileges | user namespace, `no_new_privs`, all caps dropped |
-| CPU / TLE | executor watchdog reads the host clock every 10 ms and kills when the judged time passes the limit (`cpu time limit exceeded`), or at a wall limit of 2 × limit + 1 s for programs that block (`wall time limit exceeded`); compiles are limited on gVisor's CPU count. A run past its limit is TLE whatever ended it. nsjail's `rlimit_cpu` and `time_limit` are backstops a second above the wall limit (at least 2× the limit); a watchdog error, or an nsjail that hangs, kills the whole jail and fails the job |
+| CPU / TLE | executor watchdog reads the host clock every 10 ms and kills when the judged time passes the limit plus its overshoot (`cpu time limit exceeded`; a test case that ends inside the overshoot runs again, at most twice, and is TLE only if no run comes in under the limit), or at a wall limit of 2 × limit + 1 s for programs that block (`wall time limit exceeded`); compiles are limited on gVisor's CPU count. A run past its limit is TLE whatever ended it. nsjail's `rlimit_cpu` and `time_limit` are backstops a second above the wall limit (at least 2× the limit); a watchdog error, or an nsjail that hangs, kills the whole jail and fails the job |
 | Memory / MLE | executor polls the jail cgroup's usage and kills past the limit (gVisor accounts memory but does not enforce it) |
 | Processes / fork bombs | cgroup `pids.max` + `rlimit_nproc` |
 | Output / disk | output cap + `rlimit_fsize`; a jail's `/tmp` counts against its memory |
@@ -164,6 +164,12 @@ done
 # -> sockets at /run/codinglemons/slot{1,2}/executor.sock
 ```
 
+The executor's settings are its container's environment variables (`config.py`),
+set with `docker run -e`. Among them, the overshoot: `OVERSHOOT_PERCENT` (default
+10) and `OVERSHOOT_MIN_MS` (default 50) let a `RUN_CODE` or `SUBMIT_CODE` run go
+that far past its time limit, the larger of the two. A test case that ends in
+between runs again, at most twice. CALIBRATE has none.
+
 The consumer runs on the host from the venv, with `EXECUTOR_SOCKETS` listing
 one executor socket per slot. It sends work only to slots whose executor
 reports ready (each takes 1–2 minutes to self-test after starting) and keeps
@@ -179,7 +185,7 @@ cp .env.example .env.dev    # Redis + EXECUTOR_SOCKETS
 
 ```bash
 # fast, no Redis, no containers
-.venv/bin/python -m unittest tests.test_contract tests.test_read_loop tests.test_host_clock
+.venv/bin/python -m unittest tests.test_contract tests.test_read_loop tests.test_host_clock tests.test_overshoot
 
 # Seam B: the consumer against real Redis (.env.dev) and stub executors
 .venv/bin/python -m unittest tests.test_consumer

@@ -75,6 +75,10 @@ class ExecutionConfig:
     max_driver_code_bytes: int = 256 * 1024
     max_input_bytes: int = 16 * 1024 * 1024        # one test case's input
     max_total_input_bytes: int = 48 * 1024 * 1024  # every test case's input plus expected output
+    # RUN_CODE and SUBMIT_CODE: the watchdog lets a run go this far past its enforced
+    # limit, and a test case that ends in between runs again (ticket 23).
+    overshoot_percent: float = 10
+    overshoot_min_ms: int = 50
 
     # --- Sandboxed compilation (NEW in worker2) ---
     # The compiler runs inside a jail with only the toolchain + code dir
@@ -120,6 +124,7 @@ def load_config(env_file: Optional[str]) -> WorkerConfig:
         NSJAIL_RUN_CONFIG_PATH                 — runtime jail profile
         NSJAIL_COMPILE_CONFIG_PATH             — compile jail profile
         JAIL_UID                               — the slot's host uid jails run as
+        OVERSHOOT_PERCENT, OVERSHOOT_MIN_MS    — the overshoot above a time limit
     NSJAIL_CONFIG_PATH (worker1's single profile) is still accepted as a
     fallback for the run profile.
 
@@ -176,6 +181,13 @@ def load_config(env_file: Optional[str]) -> WorkerConfig:
     e.max_output_bytes = _int("MAX_OUTPUT_BYTES", e.max_output_bytes)
     e.max_output_lines = _int("MAX_OUTPUT_LINES", e.max_output_lines)
     e.max_testcases = _int("MAX_TESTCASES", e.max_testcases)
+    e.overshoot_percent = _float("OVERSHOOT_PERCENT", e.overshoot_percent)
+    e.overshoot_min_ms = _int("OVERSHOOT_MIN_MS", e.overshoot_min_ms)
+    # Below 0 the watchdog would kill a run under its limit. Up to the limit or 1 s, the
+    # overshoot ends under nsjail's backstops (sandbox.py), at 2 x limit + 2 s or more.
+    if not (0 <= e.overshoot_percent <= 100 and 0 <= e.overshoot_min_ms <= 1000):
+        raise SystemExit(f"[config] OVERSHOOT_PERCENT must be 0..100 and OVERSHOOT_MIN_MS 0..1000, "
+                         f"got {e.overshoot_percent} and {e.overshoot_min_ms}")
     e.compile_timeout = _int("COMPILE_TIMEOUT", _int("COMPILATION_TIMEOUT", e.compile_timeout))
     e.compile_memory_limit = _int("COMPILE_MEMORY_LIMIT", e.compile_memory_limit)
     e.calibration_runs = _int("CALIBRATION_RUNS", e.calibration_runs)

@@ -55,6 +55,12 @@ def python_job(user_code, driver_code=F_DRIVER, **kw):
     return job("python", user_code, driver_code, **kw)
 
 
+def reruns(job):
+    """How many times the executor logged running one of the job's test cases again (ticket 23)."""
+    return sum(f"[{job['job_id']}] " in line and "running it again" in line
+               for line in executor.logs().splitlines())
+
+
 CPP_DRIVER = ('#include <fstream>\n#include "solution.cpp"\nint main() { auto r = f();'
               ' std::ofstream out("/stats/answer.txt"); out << r << \'\\n\'; out.close(); return out.fail(); }\n')
 def cpp_loop(iterations):
@@ -431,8 +437,10 @@ class TestPythonVerdicts(Verdicts):
         self.assertIn("debug marker 123", report["failed_testcase"]["std_output"])
 
     def test_submit_accepted(self):
-        report = self.verdict(executor.run_job(**python_job(ADD, ADD_DRIVER, test_cases=CASES)), "ACC")
+        accepted = python_job(ADD, ADD_DRIVER, test_cases=CASES)
+        report = self.verdict(executor.run_job(**accepted), "ACC")
         self.assertEqual((report["total_correct"], report["total_testcases"]), (2, 2))
+        self.assertEqual(reruns(accepted), 0)     # well under its limit: each test case runs once
 
     def test_run_code_reports_every_test_case(self):
         cases = [CASES[0], {"input": "1 1", "expectedOutput": "3"}]
@@ -471,24 +479,28 @@ class TestPythonVerdicts(Verdicts):
     def test_cpu_loop_is_time_limit_exceeded(self):
         self.verdict(executor.run_job(**python_job("def f():\n    while True: pass\n")), "TLE")
 
-    def test_cpu_spin_is_killed_within_100_ms_of_the_limit_in_judged_time(self):
-        # 200 ms budget x Python's 3 = 600 ms enforced. No driver timing: runtime is the judged time.
-        report = self.verdict(executor.run_job(**python_job(
-            "def f():\n    while True: pass\n", time_limit=200)), "TLE")
+    def test_cpu_spin_is_killed_within_100_ms_of_the_end_of_the_overshoot_and_runs_once(self):
+        # 200 ms budget x Python's 3 = 600 ms enforced, and its overshoot 60 ms (10%).
+        # No driver timing: runtime is the judged time.
+        spin = python_job("def f():\n    while True: pass\n", time_limit=200)
+        report = self.verdict(executor.run_job(**spin), "TLE")
         outcome = report["failed_testcase"]
         self.assertEqual(outcome["reason"], "cpu time limit exceeded")
         self.assertIsNone(outcome["error_message"])
-        self.assertGreater(outcome["time_ms"], 600, outcome["time_ms"])
-        self.assertLessEqual(outcome["time_ms"], 700, outcome["time_ms"])
+        self.assertGreater(outcome["time_ms"], 660, outcome["time_ms"])
+        self.assertLessEqual(outcome["time_ms"], 760, outcome["time_ms"])
         self.assertEqual(report["runtime_ms"], outcome["time_ms"])
+        self.assertEqual(reruns(spin), 0)
 
-    def test_sleeping_is_a_wall_time_limit(self):
-        # 333 ms x 3 = 999 ms enforced; wall is killed at 2 x 999 + 1000 ms.
+    def test_sleeping_is_a_wall_time_limit_and_runs_once(self):
+        # 333 ms x 3 = 999 ms enforced; wall is killed at 2 x 999 + 1000 ms. The
+        # overshoot is on the judged time only, and sleeping uses almost none of it.
+        sleep = python_job("import time\ndef f():\n    time.sleep(30)\n", time_limit=333)
         started = time.monotonic()
-        report = self.verdict(executor.run_job(**python_job(
-            "import time\ndef f():\n    time.sleep(30)\n", time_limit=333)), "TLE")
+        report = self.verdict(executor.run_job(**sleep), "TLE")
         self.assertLess(time.monotonic() - started, 4)
         self.assertEqual(report["failed_testcase"]["reason"], "wall time limit exceeded")
+        self.assertEqual(reruns(sleep), 0)
 
     def test_finishing_just_under_the_enforced_limit_is_accepted(self):
         # 500 ms x 3 = 1500 ms enforced; leave room for interpreter startup. The loop

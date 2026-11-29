@@ -7,7 +7,9 @@ aggregate. A job that fails validation is a worker failure: nothing runs and
 nothing is clamped.
 
 SUBMIT_CODE stops at the first failing test; RUN_CODE runs all and reports
-the worst by precedence; CALIBRATE is delegated to calibrate.Calibrator.
+the worst by precedence; CALIBRATE is delegated to calibrate.Calibrator. In
+SUBMIT_CODE and RUN_CODE a test case that ends in the overshoot runs again
+(runs_again); CALIBRATE has no overshoot and takes the fastest of its runs.
 
 Verdict classification is preserved verbatim from worker1 (it matches what the
 backend expects). The structural change is that compilation runs through
@@ -37,6 +39,17 @@ logger = logging.getLogger(__name__)
 
 CHECKER_MODES = ("exact", "tokens", "float")
 DEFAULT_EPSILON = 1e-6
+RERUNS = 2   # at most this many more runs for a test case that ends in the overshoot
+
+
+def runs_again(times_ms: List[int], limit_ms: int, overshoot_ms: int) -> bool:
+    """
+    Whether a test case runs again, given the judged times of its runs so far
+    (ticket 23). The latest run decides: under the limit it is kept, and past the
+    overshoot it is Time Limit Exceeded. In the overshoot it runs again, at most
+    RERUNS times, and the last of those is Time Limit Exceeded too.
+    """
+    return len(times_ms) <= RERUNS and limit_ms < times_ms[-1] <= limit_ms + overshoot_ms
 
 
 def checker_error(checker) -> Optional[str]:
@@ -260,12 +273,24 @@ class Judge:
 
     async def _run_test_cases(self, job_id, command, code_dir, toolchain, test_cases, time_limit_ms,
                               memory_limit, lang, stop_on_failure, checker) -> List[TestCaseResult]:
+        cfg = self.config.execution
+        overshoot_ms = max(math.ceil(time_limit_ms * cfg.overshoot_percent / 100), cfg.overshoot_min_ms)
         results = []
         for i, test_case in enumerate(test_cases):
             input_data = test_case.get("input", "")
             expected_output = test_case.get("expectedOutput", "").rstrip()
-            sr = await self.sandbox.run(command=command, code_dir=code_dir, toolchain=toolchain, stdin_data=input_data,
-                                        time_limit_ms=time_limit_ms, memory_limit=memory_limit)
+            times_ms = []
+            while True:
+                sr = await self.sandbox.run(command=command, code_dir=code_dir, toolchain=toolchain,
+                                            stdin_data=input_data, time_limit_ms=time_limit_ms,
+                                            overshoot_ms=overshoot_ms, memory_limit=memory_limit)
+                times_ms.append(sr.time_ms)
+                # Only the judged time can send a run back: a wall-limit kill, a forbidden
+                # syscall, or a memory or output kill decides alone.
+                if sr.time_limit_hit != "cpu" or not runs_again(times_ms, time_limit_ms, overshoot_ms):
+                    break
+                logger.info("[%s] Test case %d ended in the overshoot at %d ms judged (limit %d ms): "
+                            "running it again", job_id, i, sr.time_ms, time_limit_ms)
             tc = self._evaluate_test_case(i, sr, input_data, expected_output, lang, checker)
             results.append(tc)
             if stop_on_failure and tc.status != TestStatus.PASSED:

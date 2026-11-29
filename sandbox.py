@@ -23,13 +23,15 @@ fill the disk and nothing a job writes reaches the next one.
 
 Runs as root inside the executor's runsc container (ADR-0003). nsjail joins a
 fresh per-jail cgroup before exec; while it runs, a watchdog polls about every
-10 ms and kills the jail past its time limit, its wall limit (2 x limit + 1 s)
-or its memory limit (gVisor accounts memory but does not enforce it), tracking
-the memory peak. The run phase's time limit is on the judged time (ADR-0006):
-the host clock (`clock`, executor.HostClock) over the jail. The compile phase's,
-which only stops compile bombs, is on gVisor's CPU count. A run past its time
-limit is Time Limit Exceeded whatever ended it. Anything that stops the watchdog
-kills the jail and raises: the job is then a worker failure.
+10 ms and kills the jail past its time limit plus the overshoot its caller gives,
+its wall limit (2 x limit + 1 s) or its memory limit (gVisor accounts memory but
+does not enforce it), tracking the memory peak. The run phase's time limit is on
+the judged time (ADR-0006): the host clock (`clock`, executor.HostClock) over the
+jail. The compile phase's, which only stops compile bombs, is on gVisor's CPU
+count and has no overshoot. A run past its time limit is Time Limit Exceeded
+whatever ended it; the judge runs one that ended inside the overshoot again
+(ticket 23). Anything that stops the watchdog kills the jail and raises: the job
+is then a worker failure.
 
 nsjail's rlimit_cpu (on gVisor's CPU count) and time_limit (wall) are backstops
 for a stuck watchdog, both a second above the wall limit: at least 2x above every
@@ -166,13 +168,18 @@ class NsjailSandbox:
         stdin_data: str = "",
         time_limit_ms: int = 5000,
         memory_limit: int = 50,
+        overshoot_ms: int = 0,
     ) -> SandboxResult:
-        """Run user code in the read-only run profile (TLE-judged) with `toolchain`."""
+        """
+        Run user code in the read-only run profile (TLE-judged) with `toolchain`. The
+        watchdog kills it overshoot_ms past time_limit_ms; the wall limit stays on time_limit_ms.
+        """
         return await self._invoke(
             command, code_dir, toolchain,
             config_path=self.config.run_config_path,
             stdin_data=stdin_data,
             time_limit_ms=time_limit_ms,
+            overshoot_ms=overshoot_ms,
             memory_limit=memory_limit,
             writable=False,
             measure=True,
@@ -196,6 +203,7 @@ class NsjailSandbox:
             config_path=self.config.compile_config_path,
             stdin_data="",
             time_limit_ms=time_limit_ms,
+            overshoot_ms=0,
             memory_limit=memory_limit,
             writable=True,
             measure=False,
@@ -229,7 +237,7 @@ class NsjailSandbox:
         return cmd
 
     async def _invoke(self, command, code_dir, toolchain, *, config_path, stdin_data,
-                      time_limit_ms, memory_limit, writable, measure) -> SandboxResult:
+                      time_limit_ms, overshoot_ms, memory_limit, writable, measure) -> SandboxResult:
         log_file = tempfile.NamedTemporaryFile(prefix="nsjail_log_", suffix=".txt", delete=False)
         log_path = log_file.name
         log_file.close()
@@ -249,11 +257,14 @@ class NsjailSandbox:
             stats_path = os.path.join(stats_dir, STATS_FILENAME)
 
         # ponytail: a program that makes system calls nonstop reaches this before its judged
-        # limit above ~4.5 s (judged/wall 0.45 on the dev box, ticket 29); 3x + 1 s would cover it (32).
+        # limit above ~4.5 s, and before the end of its overshoot above ~2.25 s (judged/wall
+        # 0.45 on the dev box, ticket 29); 3x + 1 s would cover it (32).
         wall_limit_ms = 2 * time_limit_ms + 1000
         # The watchdog enforces both limits to the ms. nsjail's whole-second rlimit_cpu
-        # and time_limit are backstops a second above the wall limit.
+        # and time_limit are backstops a second above the wall limit, so above the end
+        # of any overshoot config.py allows.
         backstop_s = math.ceil(wall_limit_ms / 1000) + 1
+        kill_at_ms = time_limit_ms + overshoot_ms   # the watchdog's judged-time kill
 
         nsjail_cmd = self._build_command(
             command, code_dir, toolchain, config_path=config_path, backstop_s=backstop_s,
@@ -264,6 +275,7 @@ class NsjailSandbox:
         logger.debug("nsjail: %s", " ".join(nsjail_cmd))
 
         kill_reason = None   # first limit that killed the jail: output, memory, cpu or wall
+        killed_at_ms = 0     # the time used at the watchdog's latest time-limit kill
         watchdog_error = None   # what stopped the watchdog, if anything did
         peak_bytes = 0
         memory_bytes = memory_limit * 1024 * 1024
@@ -293,14 +305,15 @@ class NsjailSandbox:
 
         async def watchdog():
             # Keeps killing while a limit stays exceeded, so nothing forked mid-kill survives.
-            nonlocal peak_bytes, watchdog_error
+            nonlocal peak_bytes, watchdog_error, killed_at_ms
             try:
                 while True:
                     used = run_cgroup.memory_bytes() - base_bytes
                     peak_bytes = max(peak_bytes, used)
                     if used > memory_bytes:
                         kill_jail("memory")
-                    elif await time_used_ms() > time_limit_ms:
+                    elif (used_ms := await time_used_ms()) > kill_at_ms:
+                        killed_at_ms = used_ms
                         kill_jail("cpu")
                     elif (time.monotonic() - start) * 1000 > wall_limit_ms:
                         kill_jail("wall")
@@ -341,7 +354,10 @@ class NsjailSandbox:
             watcher.cancel()            # a reading it is waiting on still finishes (HostClock)
             if watchdog_error:
                 raise RuntimeError(f"the watchdog stopped: {watchdog_error}") from watchdog_error
-            time_ms = max(0, await time_used_ms())
+            # The host clock can read a little lower later (host_clock.cpu_ns reads its
+            # parts in turn): a run the watchdog killed never reports less than it read
+            # then, so never a time inside the overshoot, which the judge would run again.
+            time_ms = max(0, killed_at_ms, await time_used_ms())
 
             with open(log_path, "r", errors="replace") as f:
                 nsjail_log = f.read()
@@ -365,7 +381,7 @@ class NsjailSandbox:
             # A watchdog kill decides alone. Otherwise, in the spec's order: nsjail's
             # wall backstop, a forbidden syscall, then a run past its time limit,
             # whatever ended it: nsjail's rlimit_cpu (SIGKILL), or the program itself
-            # between two polls.
+            # in the overshoot or between two polls.
             if kill_reason in ("cpu", "wall"):
                 time_limit_hit = kill_reason
             elif kill_reason or setup_failed:
