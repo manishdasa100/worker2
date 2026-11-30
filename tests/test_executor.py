@@ -37,7 +37,9 @@ executor = None
 
 def setUpModule():
     global executor
-    executor = ExecutorContainer().__enter__()
+    # No timing self-test while this module runs (test_selftest covers them): one during
+    # the hog test or a clock swap would leave the executor not ready for an interval.
+    executor = ExecutorContainer(docker_args=("-e", "SELF_TEST_INTERVAL_S=86400")).__enter__()
 
 
 def tearDownModule():

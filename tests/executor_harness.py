@@ -62,6 +62,8 @@ class ExecutorContainer:
             # SYS_ADMIN (gVisor's, not the host's) lets the executor mount each job's workspace.
             ["docker", "run", "-d", "--rm", f"--runtime={RUNTIME}", "--network=none", "--cap-add=SYS_ADMIN",
              f"--cpuset-cpus={self.cpu}",
+             # Passed on when set here: a dev box too noisy for the 5% default sets it (README).
+             "-e", "TIMING_SPREAD_PERCENT",
              "-v", f"{self.dir}:/run/executor", *self.docker_args, IMAGE],
             check=True, capture_output=True, text=True).stdout.strip()
         self.serve_clock()

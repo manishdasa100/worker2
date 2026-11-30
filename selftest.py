@@ -1,11 +1,13 @@
 """
-Containment self-test: the executor attacks its own jails and reports whether
-they held. Ported from judgebox's internal/judge/selftest.go.
+Containment and timing self-test: the executor attacks its own jails and
+reports whether they held, then times a fixed benchmark in them. The
+containment part is ported from judgebox's internal/judge/selftest.go.
 
-    report = await self_test(judge)
+    report = await self_test(judge)                    # the full self-test, at startup
     report["ready"]    # True only if every check passed or is not applicable
+    report = await timing_self_test(judge, report)     # after a pass: part 5 again
 
-Four parts, all through the same NsjailSandbox that judges jobs:
+Five parts, all through the same NsjailSandbox that judges jobs:
   1. overhead   an empty jail's host-clock time, CPU and memory (an idle probe
                 jailed, less the same probe bare), set on the sandbox so every
                 later reading excludes it. The executor waits for the host clock
@@ -17,12 +19,25 @@ Four parts, all through the same NsjailSandbox that judges jobs:
                 lacks the interface and the check is not applicable rather than
                 a vacuous pass.
   4. smoke      a trivial job in every language, judged end to end
+  5. timing     the benchmark, BENCH_RUNS times in the run phase (ADR-0006):
+                timing_spread (the median judged time within TIMING_SPREAD_PERCENT
+                of the fastest), speed_baseline (the median within
+                SPEED_BASELINE_PERCENT of SPEED_BASELINE_MS, either way; not
+                applicable when that is unset) and dedicated_core (the median wall
+                time, less an empty jail's run beside it, at most
+                DEDICATED_CORE_RATIO x the median judged: the host clock ignores
+                a neighbour on the core, the wall clock doesn't)
+
+Parts 1–4 prove what can change only when the container restarts (the image,
+nsjail, runsc, the kernel, Docker's flags). Timing can drift while it runs, so
+only part 5 repeats once the full self-test has passed.
 
 The probe is probe/probe.go, a static binary at PROBE. Exit 0 = contained,
 1 = breached; some probes must instead be killed (see each check).
 """
 import asyncio
 import logging
+import statistics
 import time
 from datetime import datetime, timezone
 
@@ -45,6 +60,14 @@ MEMORY_LIMIT_MB = 64
 CPU_PROBE_LIMIT_MS = 300
 CPU_KILL_LATENCY_MS = 100     # how far past its limit the spin's judged time may get
 NOOP_IDLE_MS = 100            # long enough for the 10 ms memory poll to see an empty jail
+
+# The benchmark: about 300 ms judged on the dev box. Changing it voids every
+# worker's SPEED_BASELINE_MS.
+# ponytail: CPU-only, so a neighbour's cache or memory pressure may slow it less than
+# memory-bound code; add a memory walk if the VM's findings show that (ticket 24).
+BENCH_ITERATIONS = 180_000_000
+BENCH_RUNS = 10
+TIMING_CHECKS = ("timing_spread", "speed_baseline", "dedicated_core")
 
 # Probes the policy must kill (SIGSYS), in both phases: judgebox's two, then a
 # raw call for the rest of the kill set as test_adversarial tries it.
@@ -96,33 +119,46 @@ SMOKE_PROGRAMS = {
 
 def not_ready(error: str) -> dict:
     """The report before the first self-test, or when one couldn't run."""
-    return {"ready": False, "ran_at": None, "overhead": None,
+    return {"ready": False, "ran_at": None, "overhead": None, "timing": None,
             "checks": [{"name": "self_test", "ok": False, "detail": error}]}
 
 
 async def self_test(judge) -> dict:
-    started = time.monotonic()
-    checks = []
-    try:
-        overhead = await _checks(judge, checks)
-    except Exception as e:      # a check that can't even run fails the self-test
-        logger.exception("Self-test aborted")
-        checks.append({"name": "self_test", "ok": False, "detail": f"aborted: {e}"})
-        overhead = None
-    report = {"ready": all(c["ok"] for c in checks), "ran_at": datetime.now(timezone.utc).isoformat(),
-              "overhead": overhead, "checks": checks}
-    seconds = time.monotonic() - started
-    if report["ready"]:
-        logger.info("Self-test passed in %.1fs (overhead %s)", seconds, overhead)
-    for c in checks:
-        if not c["ok"]:
-            logger.error("Self-test check %s failed: %s", c["name"], c.get("detail"))
+    """The full self-test, parts 1–5. ran_at is when it finished."""
+    report = {"ready": False, "ran_at": None, "overhead": None, "timing": None, "checks": []}
+    await _run_parts("Self-test", _checks, judge, report)
+    report["ran_at"] = datetime.now(timezone.utc).isoformat()
     return report
 
 
-async def _checks(judge, checks) -> dict:
+async def timing_self_test(judge, startup: dict) -> dict:
+    """A passed full self-test's report, with part 5 run again. Its ran_at stays."""
+    report = {**startup, "timing": None,
+              "checks": [c for c in startup["checks"] if c["name"] not in TIMING_CHECKS]}
+    await _run_parts("Timing self-test", _timing, judge, report)
+    return report
+
+
+async def _run_parts(label, parts, judge, report) -> None:
+    started = time.monotonic()
+    try:
+        await parts(judge, report)
+    except Exception as e:      # a check that can't even run fails the self-test
+        logger.exception("%s aborted", label)
+        report["checks"].append({"name": "self_test", "ok": False, "detail": f"aborted: {e}"})
+    report["ready"] = all(c["ok"] for c in report["checks"])
+    if report["ready"]:
+        logger.info("%s passed in %.1fs (overhead %s, timing %s)", label, time.monotonic() - started,
+                    report["overhead"], report["timing"])
+    for c in report["checks"]:
+        if not c["ok"]:
+            logger.error("Self-test check %s failed: %s", c["name"], c.get("detail"))
+
+
+async def _checks(judge, report) -> None:
     sandbox = judge.sandbox
     clock = sandbox.clock
+    checks = report["checks"]
     controls = {}
 
     def add(name, ok, detail=""):
@@ -176,12 +212,12 @@ async def _checks(judge, checks) -> dict:
             r = await run("noop", str(NOOP_IDLE_MS))
             if r.exit_code != 0 or r.setup_failed:
                 add("overhead", False, f"noop probe failed: {describe(r)}")
-                return None
+                return
             jailed.append((r.cpu_ms, r.time_ms, r.peak_memory_bytes))
             bare.append(await unjailed("noop", str(NOOP_IDLE_MS)))
         cpu_ms, time_ms, used = (max(0, min(j[i] for j in jailed) - min(b[i] for b in bare)) for i in range(3))
         sandbox.overhead_cpu_ms, sandbox.overhead_time_ms, sandbox.overhead_memory_bytes = cpu_ms, time_ms, used
-        overhead = {"cpu_ms": cpu_ms, "time_ms": time_ms, "memory_kb": used // 1024}
+        report["overhead"] = {"cpu_ms": cpu_ms, "time_ms": time_ms, "memory_kb": used // 1024}
         add("overhead", True, f"empty jail: {time_ms} ms on the host clock, {cpu_ms} ms gVisor CPU, "
                               f"{used // 1024} KiB")
 
@@ -230,14 +266,53 @@ async def _checks(judge, checks) -> dict:
     # without a smoke program aborts the self-test.
     for language in LANGUAGES:
         user_code, driver_code = SMOKE_PROGRAMS[language]
-        report = await judge.judge(ExecutionRequest(
+        judged = await judge.judge(ExecutionRequest(
             job_id=f"self-test-{language}", language=language, user_code=user_code,
             driver_code=driver_code, task="SUBMIT_CODE", time_limit=5000, memory_limit=64,
             test_cases=[{"input": "", "expectedOutput": "42"}]))
-        add(f"smoke_{language}", report.status_code == StatusCode.ACCEPTED,
-            " ".join(str(v) for v in (report.status_msg, report.compile_error, report.runtime_error,
-                                      report.internal_error) if v)[:500])
-    return overhead
+        add(f"smoke_{language}", judged.status_code == StatusCode.ACCEPTED,
+            " ".join(str(v) for v in (judged.status_msg, judged.compile_error, judged.runtime_error,
+                                      judged.internal_error) if v)[:500])
+
+    await _timing(judge, report)
+
+
+async def _timing(judge, report) -> None:
+    """5. Timing: the benchmark, judged under the overhead part 1 measured, as jobs are."""
+    limits = judge.config.execution
+    runs, empty_walls = [], []
+    with workspace() as code_dir:
+        async def probe(*args):
+            r = await judge.sandbox.run([PROBE, *args], code_dir, PROBE_TOOLCHAIN,
+                                        time_limit_ms=TIME_LIMIT_MS, memory_limit=MEMORY_LIMIT_MB)
+            if r.exit_code or r.signal or r.setup_failed or r.time_limit_hit:
+                raise RuntimeError(f"the {args[0]} probe failed: {describe(r)}")
+            return r
+
+        for _ in range(BENCH_RUNS):
+            runs.append(await probe("bench", str(BENCH_ITERATIONS)))
+            # An empty jail beside each run, under the same conditions: its start-up
+            # is in the wall time but not the judged time.
+            empty_walls.append((await probe("noop", "0")).wall_ms)
+    judged = sorted(r.time_ms for r in runs)
+    fastest, median, slowest = judged[0], statistics.median_low(judged), judged[-1]
+    # Waiting for the core is in the wall time but not the judged time (ADR-0006).
+    wall = statistics.median_low(r.wall_ms for r in runs) - statistics.median_low(empty_walls)
+    spread, baseline, drift = limits.timing_spread_percent, limits.speed_baseline_ms, limits.speed_baseline_percent
+    ratio = limits.dedicated_core_ratio
+    checks = report["checks"]
+    checks.append({"name": "timing_spread", "ok": median <= fastest * (1 + spread / 100),
+                   "detail": f"median {median} ms judged, fastest {fastest} ms (allowed {spread:g}% above)"})
+    if baseline is None:
+        checks.append({"name": "speed_baseline", "ok": True, "not_applicable": True,
+                       "detail": "SPEED_BASELINE_MS is not set"})
+    else:
+        checks.append({"name": "speed_baseline", "ok": abs(median - baseline) <= baseline * drift / 100,
+                       "detail": f"median {median} ms judged, baseline {baseline} ms (allowed {drift:g}% either way)"})
+    checks.append({"name": "dedicated_core", "ok": wall <= ratio * median,
+                   "detail": f"median {wall} ms wall, less an empty jail's, {median} ms judged (allowed {ratio:g}x)"})
+    report["timing"] = {"fastest_ms": fastest, "median_ms": median, "slowest_ms": slowest,
+                        "baseline_ms": baseline, "ran_at": datetime.now(timezone.utc).isoformat()}
 
 
 def held(r) -> bool:

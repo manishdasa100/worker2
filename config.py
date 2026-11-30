@@ -79,6 +79,15 @@ class ExecutionConfig:
     # limit, and a test case that ends in between runs again (ticket 23).
     overshoot_percent: float = 10
     overshoot_min_ms: int = 50
+    # The timing self-test (ticket 24). The speed baseline is the benchmark's median judged
+    # time when this worker's problems were calibrated; None leaves it unchecked.
+    speed_baseline_ms: Optional[int] = None
+    speed_baseline_percent: float = 5     # how far the median may drift from it, either way
+    timing_spread_percent: float = 5      # how far the median may sit above the fastest run
+    # The most its median wall time may be of its median judged time, the wall less an empty
+    # jail's: more means something else ran on the slot's core. Dev box: 1.1-1.3 alone,
+    # 2.3-2.7 with a hog on the core (ticket 24).
+    dedicated_core_ratio: float = 1.5
 
     # --- Sandboxed compilation (NEW in worker2) ---
     # The compiler runs inside a jail with only the toolchain + code dir
@@ -125,6 +134,8 @@ def load_config(env_file: Optional[str]) -> WorkerConfig:
         NSJAIL_COMPILE_CONFIG_PATH             — compile jail profile
         JAIL_UID                               — the slot's host uid jails run as
         OVERSHOOT_PERCENT, OVERSHOOT_MIN_MS    — the overshoot above a time limit
+        SPEED_BASELINE_MS, SPEED_BASELINE_PERCENT, TIMING_SPREAD_PERCENT, DEDICATED_CORE_RATIO
+                                               — the timing self-test's baseline and tolerances
     NSJAIL_CONFIG_PATH (worker1's single profile) is still accepted as a
     fallback for the run profile.
 
@@ -188,6 +199,19 @@ def load_config(env_file: Optional[str]) -> WorkerConfig:
     if not (0 <= e.overshoot_percent <= 100 and 0 <= e.overshoot_min_ms <= 1000):
         raise SystemExit(f"[config] OVERSHOOT_PERCENT must be 0..100 and OVERSHOOT_MIN_MS 0..1000, "
                          f"got {e.overshoot_percent} and {e.overshoot_min_ms}")
+    baseline = os.environ.get("SPEED_BASELINE_MS", "").strip()
+    e.speed_baseline_ms = int(baseline) if baseline else None
+    e.speed_baseline_percent = _float("SPEED_BASELINE_PERCENT", e.speed_baseline_percent)
+    e.timing_spread_percent = _float("TIMING_SPREAD_PERCENT", e.timing_spread_percent)
+    e.dedicated_core_ratio = _float("DEDICATED_CORE_RATIO", e.dedicated_core_ratio)
+    # Out of these bounds a timing check could never pass, or never fail: a typo, not a choice.
+    if (e.speed_baseline_ms is not None and e.speed_baseline_ms <= 0) \
+            or not (0 <= e.speed_baseline_percent <= 100 and 0 <= e.timing_spread_percent <= 100) \
+            or not 1 <= e.dedicated_core_ratio <= 10:
+        raise SystemExit(f"[config] SPEED_BASELINE_MS must be above 0, SPEED_BASELINE_PERCENT and "
+                         f"TIMING_SPREAD_PERCENT 0..100 and DEDICATED_CORE_RATIO 1..10, got "
+                         f"{e.speed_baseline_ms}, {e.speed_baseline_percent}, {e.timing_spread_percent} "
+                         f"and {e.dedicated_core_ratio}")
     e.compile_timeout = _int("COMPILE_TIMEOUT", _int("COMPILATION_TIMEOUT", e.compile_timeout))
     e.compile_memory_limit = _int("COMPILE_MEMORY_LIMIT", e.compile_memory_limit)
     e.calibration_runs = _int("CALIBRATION_RUNS", e.calibration_runs)

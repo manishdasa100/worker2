@@ -13,6 +13,7 @@ connection, except the clock connection.
                                                        self-test failed or hasn't finished
     {"method": "ready"}
       -> {"ready": bool, "ran_at": <ISO time or null>, "overhead": {...},
+          "timing": {"fastest_ms", "median_ms", "slowest_ms", "baseline_ms", "ran_at"},
           "checks": [{"name", "ok", "detail", "not_applicable"?}]}   (selftest.py)
     {"method": "clock"}       opened and kept by the consumer (host_clock.py): the
                               executor sends an empty line for each reading of the
@@ -22,9 +23,12 @@ connection, except the clock connection.
 connection the executor is not ready (the `host_clock` check). The run phase
 judges time on it (sandbox.py). A job that loses it mid-run is a worker failure.
 
-The containment self-test runs at startup and every SELF_TEST_INTERVAL_S, holding
-the same lock as jobs, so it never runs beside one. Each waits for the host clock
-first, without the lock.
+The full self-test (containment, smoke and timing) runs at startup, and again
+every SELF_TEST_INTERVAL_S until it passes. After that only its timing checks
+run every SELF_TEST_INTERVAL_S, and `ready` combines the startup results with
+the latest timing results: `ran_at` stays the full run's, `timing.ran_at` is
+the latest timing run's. Each run holds the same lock as jobs, so it never runs
+beside one, and waits for the host clock first, without the lock.
 
     python3 executor.py      # config from the environment (see Dockerfile)
 """
@@ -41,7 +45,7 @@ from config import load_config
 from judge import Judge
 from models import WORKER_FAILURE_CODES, ExecutionRequest
 from sandbox import workspace
-from selftest import not_ready, self_test
+from selftest import not_ready, self_test, timing_self_test
 
 logger = logging.getLogger("executor")
 
@@ -121,12 +125,17 @@ class Executor:
         self.report = not_ready("the first self-test has not finished")
 
     async def self_test_forever(self) -> None:
+        startup = None      # the full self-test's report, once one passes
         while True:
             # The self-test judges time on the host clock, and the consumer may connect
             # after this socket appears. Without the clock no job runs, so none waits.
             await self.clock.wait()
             async with self._one_job:
-                self.report = await self_test(self.judge)
+                if startup is None:
+                    self.report = await self_test(self.judge)
+                    startup = self.report if self.report["ready"] else None
+                else:
+                    self.report = await timing_self_test(self.judge, startup)
             await asyncio.sleep(SELF_TEST_INTERVAL_S)
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

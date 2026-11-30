@@ -170,6 +170,26 @@ set with `docker run -e`. Among them, the overshoot: `OVERSHOOT_PERCENT` (defaul
 that far past its time limit, the larger of the two. A test case that ends in
 between runs again, at most twice. CALIBRATE has none.
 
+Each executor runs its full self-test (`selftest.py`: containment, a smoke job
+per language and the timing checks) at startup, and again every
+`SELF_TEST_INTERVAL_S` (default 600) until it passes. After that only the timing
+checks run, every `SELF_TEST_INTERVAL_S`: the rest proves what can change only
+when the container restarts. The timing checks time a fixed CPU loop of about
+300 ms ten times in a run jail (ADR-0006), and the executor is not ready while
+one fails. Its `ready` report shows the numbers under `timing`.
+
+- `timing_spread`: the median judged time is within `TIMING_SPREAD_PERCENT`
+  (default 5) of the fastest.
+- `speed_baseline`: the median is within `SPEED_BASELINE_PERCENT` (default 5)
+  of `SPEED_BASELINE_MS`, faster or slower. Set `SPEED_BASELINE_MS` to the
+  `timing.median_ms` the worker reports before its problems are calibrated.
+  After a hardware change, record it again, then re-calibrate every problem.
+  Unset, the check is not applicable, as in local dev and the tests.
+- `dedicated_core`: the median wall time, less an empty jail's run beside
+  it, is at most `DEDICATED_CORE_RATIO` (default 1.5) × the median judged
+  time. Anything else running on the slot's core fails it, since the judged
+  time ignores waiting for the core.
+
 The consumer runs on the host from the venv, with `EXECUTOR_SOCKETS` listing
 one executor socket per slot. It sends work only to slots whose executor
 reports ready (each takes 1–2 minutes to self-test after starting) and keeps
@@ -198,10 +218,17 @@ cp .env.example .env.dev    # Redis + EXECUTOR_SOCKETS
 .venv/bin/python -m unittest tests.test_slots
 ```
 
-Every executor runs its containment self-test (`selftest.py`, with the probe in
+Every executor runs its full self-test (`selftest.py`, with the probe in
 `probe/probe.go`) before it takes work, so each Seam A container takes 1–2 minutes
-to become ready. `tests/test_selftest.py` reads the report back through `ready`,
-on a healthy executor and on ones with a weakened policy or a missing toolchain.
+to become ready. `tests/test_selftest.py` reads the report back through `ready`:
+on a healthy executor, one with a CPU hog on its core, ones with a speed
+baseline at, half and double the measured median, and ones with a weakened
+policy or a missing toolchain.
+
+The harness passes `TIMING_SPREAD_PERCENT` on to every executor when it is set.
+A dev box too noisy for the 5% default runs Seam A with a looser one, for
+example `TIMING_SPREAD_PERCENT=20` on the VirtualBox dev box, whose median ran
+2–15% above its fastest. The VM runs it at the default.
 
 `tests/verdict_matrix.py` drives the judge in-process and is parked.
 `tests/test_adversarial.py` covers containment through Seam A: seccomp in both

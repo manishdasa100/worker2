@@ -7,7 +7,8 @@
 // default_deny no longer tries getcpu, which our policies allow (the JVM's
 // sched_getcpu makes the real syscall under gVisor); ioctl_highbits uses a
 // pipe; noop can idle so its memory gets polled; and `syscall` makes any
-// raw syscall, for the rest of the kill set.
+// raw syscall, for the rest of the kill set; `bench` is the timing self-test's
+// benchmark.
 //
 // Convention: exit 0 = the containment held (the attempt failed the way it
 // should). Exit 1 = containment broken. Some probes are expected to be killed
@@ -63,6 +64,16 @@ func run(args []string) int {
 	case "sleep":
 		time.Sleep(time.Hour)
 		return 1
+	case "bench":
+		// The timing self-test's benchmark: a fixed CPU-bound loop of `arg`
+		// iterations, each waiting on the last. Not in judgebox.
+		n, _ := strconv.Atoi(arg(args, 1))
+		x := uint64(1)
+		for i := 0; i < n; i++ {
+			x = x*6364136223846793005 + 1442695040888963407
+		}
+		fmt.Println(x) // used, so the loop stays
+		return 0
 	case "threads":
 		n, _ := strconv.Atoi(arg(args, 1))
 		started := make(chan struct{})
