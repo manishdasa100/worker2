@@ -88,7 +88,8 @@ executor container under gVisor (`runsc`, `--network=none`). The executor is
 root in its container (with gVisor's `CAP_SYS_ADMIN`, to mount workspaces); each
 jail runs as one unprivileged user mapped to the slot's own host uid
 (`JAIL_UID`, ≥ 61000: 61001 for slot 1, 61002 for slot 2), which owns nothing.
-Each slot's executor is pinned to its own core; core 0 stays with the consumer.
+Each slot's executor is pinned to a physical core of its own; the consumer, the
+OS, Redis and Docker share another.
 
 | Boundary | Enforced by |
 |---|---|
@@ -156,13 +157,25 @@ sudo runsc install --runtime=runsc-executor -- --platform=systrap --host-uds=cre
 sudo systemctl reload docker
 
 docker build -t codinglemons-executor .
-for i in 1 2; do     # slot i: core i, its own jail uid and socket directory
-  docker run -d --name executor-slot$i --restart=unless-stopped --runtime=runsc-executor \
-    --network=none --cap-add=SYS_ADMIN --cpuset-cpus=$i -e JAIL_UID=6100$i \
-    -v /run/codinglemons/slot$i:/run/executor codinglemons-executor
-done
-# -> sockets at /run/codinglemons/slot{1,2}/executor.sock
+# One slot: jail uid 61001, socket directory slot1, CPU 1 on the dev box
+# (on the VM, the hardware thread the runbook's section 5 picks)
+docker run -d --name executor-slot1 --restart=unless-stopped --runtime=runsc-executor \
+  --network=none --cap-add=SYS_ADMIN --cpuset-cpus=1 -e JAIL_UID=61001 \
+  -v /run/codinglemons/slot1:/run/executor codinglemons-executor
+# -> socket at /run/codinglemons/slot1/executor.sock
 ```
+
+A worker runs one slot by default, on a whole physical core with nothing else
+on it (ADR-0006). On a VM with two hardware threads per core, the slot runs on
+one thread and `isolcpus` keeps everything else off both threads of that core
+(the VM runbook, section 5). A second slot (`executor-slot2`, its own whole
+core, `JAIL_UID=61002`, socket directory `slot2`) is allowed only when both hold:
+
+- `tests/test_slots.py` passes on that machine, with `SLOT_CPUS` set to the two
+  slots' CPUs: running both slots at once takes at most 1.05× the wall time of
+  one alone.
+- The consumer serves the host clock from its own process (ticket 31). With two
+  slots, one slot's large result can otherwise delay the other's clock.
 
 The executor's settings are its container's environment variables (`config.py`),
 set with `docker run -e`. Among them, the overshoot: `OVERSHOOT_PERCENT` (default
@@ -215,7 +228,7 @@ cp .env.example .env.dev    # Redis + EXECUTOR_SOCKETS
 # and serves it the host clock with the consumer's code
 .venv/bin/python -m unittest tests.test_executor tests.test_adversarial tests.test_selftest
 
-# Seam A, two slots pinned to cores 1 and 2 (needs 3 cores): concurrency and timing fairness
+# Seam A, two slots pinned to CPUs 1 and 2: whether a second slot is allowed
 .venv/bin/python -m unittest tests.test_slots
 ```
 
@@ -229,7 +242,9 @@ policy or a missing toolchain.
 The harness passes `TIMING_SPREAD_PERCENT` on to every executor when it is set.
 A dev box too noisy for the 5% default runs Seam A with a looser one, for
 example `TIMING_SPREAD_PERCENT=20` on the VirtualBox dev box, whose median ran
-2–15% above its fastest. The VM runs it at the default.
+2–15% above its fastest. The VM runs it at the default. `SLOT_CPUS` (default
+`1,2`, slot 1's first) sets the CPUs Seam A pins its executors to; on the VM it
+names the slots' hardware threads (runbook section 5).
 
 `tests/verdict_matrix.py` drives the judge in-process and is parked.
 `tests/test_adversarial.py` covers containment through Seam A: seccomp in both

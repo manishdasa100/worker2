@@ -14,7 +14,7 @@ or base-image upgrade:
     the wall limit (2 x limit + 1 s) first once this ratio drops below about 0.33.
 
 Runs a C program in the executor's own run jail, inside the executor image under
-runsc, pinned to core 1 (slot 1's) and served the host clock from here as the
+runsc, pinned to slot 1's CPU (the first of SLOT_CPUS, default 1) and served the host clock from here as the
 consumer serves it. An empty run's cost is taken off every reading, as the
 self-test does for the executor. Needs Docker.
 """
@@ -29,6 +29,7 @@ import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+SLOT_CPU = os.environ.get("SLOT_CPUS", "1").split(",")[0]
 IMAGE = os.environ.get("EXECUTOR_IMAGE", "codinglemons-executor")
 RUNTIME = os.environ.get("EXECUTOR_RUNTIME", "runsc-executor")
 SOCKET = "clock.sock"
@@ -74,7 +75,7 @@ def on_host() -> None:
     threading.Thread(target=host_clock.serve, args=(os.path.join(run_dir, SOCKET), stop), daemon=True).start()
     try:
         subprocess.run(["docker", "run", "--rm", f"--runtime={RUNTIME}", "--network=none", "--cap-add=SYS_ADMIN",
-                        "--cpuset-cpus=1", "-v", f"{HERE}:/tools:ro", "-v", f"{run_dir}:/run/executor", IMAGE,
+                        f"--cpuset-cpus={SLOT_CPU}", "-v", f"{HERE}:/tools:ro", "-v", f"{run_dir}:/run/executor", IMAGE,
                         "python3", "-u", "/tools/measure_backstops.py", "--in-container"], check=True)
     finally:
         stop.set()

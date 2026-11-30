@@ -12,7 +12,9 @@ keeps the executor's core busy from another container.
 
 Entering waits for the startup self-test and fails unless it passed; pass
 require_ready=False to inspect a failing one. docker_args go to `docker run`;
-cpu is the core it is pinned to (slot 1's, core 1, by default).
+cpu is the CPU it is pinned to, slot 1's by default. SLOT_CPUS lists the slots'
+CPUs, slot 1's first (default 1,2). On the VM, set it to the hardware threads
+the slots run on (runbook section 5).
 
 Builds the image from this checkout first (cached, so quick when unchanged).
 EXECUTOR_RUNTIME picks the Docker runtime: it must be runsc with
@@ -35,6 +37,7 @@ import host_clock  # noqa: E402  the consumer's code
 
 IMAGE = os.environ.get("EXECUTOR_IMAGE", "codinglemons-executor")
 RUNTIME = os.environ.get("EXECUTOR_RUNTIME", "runsc-executor")
+SLOT_CPUS = [int(cpu) for cpu in os.environ.get("SLOT_CPUS", "1,2").split(",")]
 STARTUP_TIMEOUT_S = 60
 SELF_TEST_TIMEOUT_S = 600
 JOB_TIMEOUT_S = 300
@@ -43,10 +46,11 @@ JOB_TIMEOUT_S = 300
 class ExecutorContainer:
     def __init__(self, docker_args=(), require_ready=True, cpu=None):
         self.docker_args = list(docker_args)
-        # Slot 1's core, as in production (spec: the consumer keeps core 0, slot i
-        # is pinned to core i); unpinned, JIT threads run in parallel and CPU time
-        # outgrows wall time.
-        self.cpu = min(1, os.cpu_count() - 1) if cpu is None else cpu
+        # Slot 1's CPU, as in production; unpinned, JIT threads run in parallel
+        # and CPU time outgrows wall time. A one-CPU box has only CPU 0.
+        if cpu is None:
+            cpu = SLOT_CPUS[0] if os.cpu_count() > 1 else 0
+        self.cpu = cpu
         self.require_ready = require_ready
         self.dir = tempfile.mkdtemp(prefix="executor-")   # short: AF_UNIX paths max out at 108 bytes
         os.chmod(self.dir, 0o777)                         # the container's root binds the socket here
