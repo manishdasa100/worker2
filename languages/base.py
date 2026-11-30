@@ -30,6 +30,13 @@ Per-language fairness knobs (applied by the judge):
                         the text of the group that matched (one, or one per alternative)
                         in its last match is added to a Runtime Error's reason
                         ("exit code 1: IndexError"). None: no names.
+  stack_overflow_pattern — regex (multiline) for the line the runtime prints when the
+                        stack runs out. When it is the error that ended the program
+                        (the last in stderr), the reason names "stack limit exceeded"
+                        instead. None: an overflow looks like any other crash.
+
+Every language gets the same stack, STACK_MB, in the run phase: C, C++ and Rust
+from the jail's stack rlimit, the other runtimes sized to match (ticket 26).
 """
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -38,6 +45,8 @@ from typing import List, Optional
 LOADER = "/lib64/ld-linux-x86-64.so.2"
 # What any dynamically linked program needs: the loader and the shared libraries.
 SHARED_LIBS = (LOADER, "/usr/lib/x86_64-linux-gnu")
+# The run phase's stack in every language: sandbox/run.cfg's rlimit_stack.
+STACK_MB = 64
 
 
 @dataclass(frozen=True)
@@ -53,6 +62,7 @@ class BaseLanguage(ABC):
     memory_baseline_mb: int = 0
     oom_error_markers: tuple = ()
     error_name_pattern: Optional[str] = None
+    stack_overflow_pattern: Optional[str] = None
 
     @property
     @abstractmethod

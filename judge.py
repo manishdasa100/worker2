@@ -109,10 +109,21 @@ def floats_close(got: str, want: str, abs_eps: float, rel_eps: float) -> bool:
     return abs(x - y) <= max(abs_eps, rel_eps * abs(y))
 
 
-def error_name(stderr: str, pattern: Optional[str]) -> Optional[str]:
-    """The runtime error's name: the group that matched in pattern's last match in stderr, at most 80 characters."""
-    matches = list(re.finditer(pattern, stderr, re.MULTILINE)) if pattern else []
-    return matches[-1].group(matches[-1].lastindex)[:80] if matches else None
+def error_name(stderr: str, lang) -> Optional[str]:
+    """
+    What a Runtime Error's reason names, from the error that ended the program: the last
+    one in stderr. "stack limit exceeded" if that is lang's stack overflow, else the group
+    that matched in lang's error_name_pattern's last match, at most 80 characters.
+    """
+    def last_match(pattern):
+        matches = list(re.finditer(pattern, stderr, re.MULTILINE)) if pattern else []
+        return matches[-1] if matches else None
+
+    name, overflow = last_match(lang.error_name_pattern), last_match(lang.stack_overflow_pattern)
+    # A Python traceback's name match starts at its first line, so the overflow's line inside it comes after.
+    if overflow and (not name or overflow.start() >= name.start()):
+        return "stack limit exceeded"
+    return name.group(name.lastindex)[:80] if name else None
 
 
 def signal_name(number: int) -> str:
@@ -342,7 +353,7 @@ class Judge:
                 error_msg = f"Runtime error (exit code {sandbox_result.exit_code})" + (f"\n{stderr}" if stderr else "")
                 reason = f"exit code {sandbox_result.exit_code}"
             # Only stderr: debug output and the answer can't fake a name.
-            name = error_name(sandbox_result.stderr or "", lang.error_name_pattern)
+            name = error_name(sandbox_result.stderr or "", lang)
             if name and sandbox_result.signal != signal.SIGSYS:
                 reason += f": {name}"
             return TestCaseResult(index, TestStatus.RUNTIME_ERROR, input_data, expected_output,

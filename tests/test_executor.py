@@ -249,6 +249,123 @@ class TestRuntimeErrorNames(Verdicts):
         self.assertEqual(report["failed_testcase"]["reason"], "exit code 3")
 
 
+# Per language: a recursion with no end, and its reason at a 128 MB budget. The stack's
+# memory counts, so at 64 MB some (Python, C++) are Memory Limit Exceeded instead. In C,
+# C++ and Rust an overflow is a plain SIGSEGV; the pad keeps the compiler from making a loop of it.
+NATIVE_ENDLESS = "int d(int n) { volatile char pad[16]; pad[0] = (char)n; return d(n + 1) + pad[0]; }\n"
+ENDLESS_RECURSION = {
+    "python": ("def d(n):\n    return d(n + 1) + 1\ndef f():\n    return d(0)\n", "exit code 1: stack limit exceeded"),
+    "java": ("public class Solution { static int d(int n) { return d(n + 1) + 1; }"
+             " static int f() { return d(0); } }\n", "exit code 1: stack limit exceeded"),
+    "javascript": ("function d(n) { return d(n + 1) + 1; }\n" + js_solution("return d(0);"),
+                   "exit code 1: stack limit exceeded"),
+    "go": ("package main\n\nfunc d(n int) int {\n\treturn d(n+1) + 1\n}\n\nfunc f() int {\n\treturn d(0)\n}\n",
+           "exit code 2: stack limit exceeded"),
+    "c": (NATIVE_ENDLESS + "int f(void) { return d(0); }\n", "signal SIGSEGV"),
+    "cpp": (NATIVE_ENDLESS + "int f() { return d(0); }\n", "signal SIGSEGV"),
+    "rust": ("fn d(n: u64) -> u64 {\n    let pad = [n as u8; 16];\n    let r = d(n + 1);\n"
+             "    std::hint::black_box(&pad);\n    r + 1\n}\n" + rust_solution("d(0) as i32"), "signal SIGSEGV"),
+}
+
+
+# Per language: a recursive DFS down a path of 100,000 nodes, from an adjacency list.
+# Natively ~300 bytes a frame: about 30 MB of stack, far past the usual 8 MB default.
+DEEP_DFS = {
+    "python": ("def f():\n    n = 100000\n    adj = [[] for _ in range(n)]\n"
+               "    for i in range(1, n):\n        adj[i - 1].append(i)\n        adj[i].append(i - 1)\n"
+               "    def depth(u, p):\n        best = 0\n        for v in adj[u]:\n"
+               "            if v != p:\n                best = max(best, depth(v, u))\n        return best + 1\n"
+               "    return 42 if depth(0, -1) == n else 0\n"),
+    "java": ("import java.util.*;\npublic class Solution { static List<List<Integer>> adj = new ArrayList<>();\n"
+             "  static int depth(int u, int p) { int best = 0;"
+             " for (int v : adj.get(u)) if (v != p) best = Math.max(best, depth(v, u)); return best + 1; }\n"
+             "  static int f() { int n = 100000; for (int i = 0; i < n; i++) adj.add(new ArrayList<>());\n"
+             "    for (int i = 1; i < n; i++) { adj.get(i - 1).add(i); adj.get(i).add(i - 1); }\n"
+             "    return depth(0, -1) == n ? 42 : 0; } }\n"),
+    "javascript": ("function depth(adj, u, p) { let best = 0;\n"
+                   "  for (const v of adj[u]) if (v !== p) best = Math.max(best, depth(adj, v, u)); return best + 1; }\n"
+                   + js_solution("const n = 100000, adj = Array.from({ length: n }, () => []);\n"
+                                 "for (let i = 1; i < n; i++) { adj[i - 1].push(i); adj[i].push(i - 1); }\n"
+                                 "return depth(adj, 0, -1) === n ? 42 : 0;")),
+    "go": ("package main\n\nvar adj [][]int\n\nfunc depth(u, p int) int {\n\tbest := 0\n"
+           "\tfor _, v := range adj[u] {\n\t\tif v != p {\n\t\t\tbest = max(best, depth(v, u))\n\t\t}\n\t}\n"
+           "\treturn best + 1\n}\n\nfunc f() int {\n\tn := 100000\n\tadj = make([][]int, n)\n"
+           "\tfor i := 1; i < n; i++ {\n\t\tadj[i-1] = append(adj[i-1], i)\n\t\tadj[i] = append(adj[i], i-1)\n\t}\n"
+           "\tif depth(0, -1) == n {\n\t\treturn 42\n\t}\n\treturn 0\n}\n"),
+    "c": ("#include <stdlib.h>\nint *head, *next, *to, edges;\n"
+          "void add(int u, int v) { to[edges] = v; next[edges] = head[u]; head[u] = edges++; }\n"
+          "int depth(int u, int p) { volatile char frame[256]; frame[0] = 0; int best = 0;\n"
+          "  for (int e = head[u]; e != -1; e = next[e]) if (to[e] != p) { int d = depth(to[e], u); if (d > best) best = d; }\n"
+          "  return best + 1 + frame[0]; }\n"
+          "int f(void) { const int n = 100000; head = malloc(n * sizeof *head);"
+          " next = malloc(2 * n * sizeof *next); to = malloc(2 * n * sizeof *to);\n"
+          "  for (int i = 0; i < n; i++) head[i] = -1;\n"
+          "  for (int i = 1; i < n; i++) { add(i - 1, i); add(i, i - 1); }\n"
+          "  return depth(0, -1) == n ? 42 : 0; }\n"),
+    "cpp": ("#include <vector>\nstd::vector<std::vector<int>> adj;\n"
+            "int depth(int u, int p) { volatile char frame[256]; frame[0] = 0; int best = 0;\n"
+            "  for (int v : adj[u]) if (v != p) { int d = depth(v, u); if (d > best) best = d; }\n"
+            "  return best + 1 + frame[0]; }\n"
+            "int f() { const int n = 100000; adj.assign(n, {});\n"
+            "  for (int i = 1; i < n; i++) { adj[i - 1].push_back(i); adj[i].push_back(i - 1); }\n"
+            "  return depth(0, -1) == n ? 42 : 0; }\n"),
+    "rust": ("fn depth(adj: &[Vec<usize>], u: usize, p: usize) -> usize {\n"
+             "    let frame = std::hint::black_box([0u8; 256]);\n"
+             "    let mut best = 0;\n"
+             "    for &v in &adj[u] { if v != p { best = best.max(depth(adj, v, u)); } }\n"
+             "    best + 1 + frame[0] as usize\n}\n"
+             "pub fn f() -> i32 {\n    let n = 100_000;\n    let mut adj = vec![Vec::new(); n];\n"
+             "    for i in 1..n { adj[i - 1].push(i); adj[i].push(i - 1); }\n"
+             "    if depth(&adj, 0, usize::MAX) == n { 42 } else { 0 }\n}\n"),
+}
+
+
+class TestStack(Verdicts):
+    """One 64 MB stack in every language (ticket 26)."""
+
+    def test_recursive_dfs_of_depth_100000_fits_a_64_mb_budget_in_every_language(self):
+        for language, solution in DEEP_DFS.items():
+            with self.subTest(language=language):
+                self.verdict(executor.run_job(**job(language, solution, MATRIX[language][0],
+                                                    time_limit=2000, memory_limit=64)), "ACC")
+
+    def test_endless_recursion_is_a_runtime_error_in_every_language(self):
+        for language, (solution, reason) in ENDLESS_RECURSION.items():
+            with self.subTest(language=language):
+                report = self.verdict(executor.run_job(**job(language, solution, MATRIX[language][0],
+                                                             time_limit=2000, memory_limit=128)), "RE")
+                self.assertEqual(report["failed_testcase"]["reason"], reason)
+
+    def test_the_error_that_ended_the_program_decides(self):
+        for language, solution, reason in (
+            # The traceback shows the RecursionError, then the IndexError raised while handling it.
+            ("python", "def d(n):\n    return d(n + 1) + 1\ndef f():\n    try:\n        return d(0)\n"
+                       "    except RecursionError:\n        return [][1]\n", "exit code 1: IndexError"),
+            ("javascript", js_solution("return new Array(-1).length;"), "exit code 1: RangeError"),
+        ):
+            with self.subTest(language=language):
+                report = self.verdict(executor.run_job(**job(language, solution, MATRIX[language][0],
+                                                             memory_limit=128)), "RE")
+                self.assertEqual(report["failed_testcase"]["reason"], reason)
+
+    def test_a_program_may_raise_its_own_limit_up_to_its_memory(self):
+        for language, solution in (
+            ("python", "import sys\ndef d(n):\n    return d(n + 1) + 1\n"
+                       "def f():\n    sys.setrecursionlimit(10**8)\n    return d(0)\n"),
+            # In its own init, which runs after the worker's.
+            ("go", 'package main\n\nimport "runtime/debug"\n\nfunc init() {\n\tdebug.SetMaxStack(1 << 30)\n}\n\n'
+                   "func d(n int) int {\n\treturn d(n+1) + 1\n}\n\nfunc f() int {\n\treturn d(0)\n}\n"),
+            ("java", "public class Solution { static int r; static int d(int n) { return d(n + 1) + 1; }"
+                     " static int f() throws Exception { Thread t = new Thread(null, () -> { r = d(0); }, \"deep\", 1L << 30);"
+                     " t.start(); t.join(); return r; } }\n"),
+        ):
+            with self.subTest(language=language):
+                report = self.verdict(executor.run_job(**job(language, solution, MATRIX[language][0],
+                                                             time_limit=2000, memory_limit=128)), "MLE")
+                # The memory watch's kill, not the runtime failing to grow the stack.
+                self.assertNotIn(OOM_MARKERS[language], report["failed_testcase"]["stderr"] or "")
+
+
 class TestCpp(Verdicts):
     def test_driver_including_the_solution_links_without_duplicate_symbols(self):
         # Compiling solution.cpp on its own as well would define f and counter twice.
@@ -273,18 +390,6 @@ class TestCpp(Verdicts):
         report = self.verdict(executor.run_job(**job("cpp", solution, CPP_DRIVER)), "RE")
         self.assertIn("forbidden syscall", report["runtime_error"])
         self.assertEqual(report["failed_testcase"]["reason"], "forbidden syscall")
-
-    def test_recursive_dfs_of_depth_100000_fits_a_128_mb_budget(self):
-        # ~300 bytes a frame: about 30 MB of stack, far past the usual 8 MB default.
-        solution = ("#include <vector>\nstd::vector<std::vector<int>> adj;\n"
-                    "int depth(int u, int p) { volatile char frame[256]; frame[0] = 0; int best = 0;\n"
-                    "  for (int v : adj[u]) if (v != p) { int d = depth(v, u); if (d > best) best = d; }\n"
-                    "  return best + 1 + frame[0]; }\n"
-                    "int f() { const int n = 100000; adj.assign(n, {});\n"
-                    "  for (int i = 1; i < n; i++) { adj[i - 1].push_back(i); adj[i].push_back(i - 1); }\n"
-                    "  return depth(0, -1) == n ? 42 : 0; }\n")
-        self.verdict(executor.run_job(**job("cpp", solution, CPP_DRIVER, memory_limit=128)), "ACC")
-
 
     def test_finishing_over_the_limit_before_the_watchdog_sees_it_is_time_limit_exceeded(self):
         # Each reading answered 0.8 s late: the ~40 ms loop has written its answer and
@@ -384,7 +489,7 @@ class TestJavaScript(Verdicts):
                                             JS_DRIVER, time_limit=5000, memory_limit=128)), "MLE")
 
     def test_calibrations_memory_limit_starts_node(self):
-        # 1024 MB stack rlimit: with V8's default four worker threads Node hangs at startup.
+        # CALIBRATE's 1024 MB is the largest heap Node gets, so the most address space (rlimit_as).
         report = self.verdict(executor.run_job(**job("javascript", MATRIX["javascript"][1]["ACC"], JS_DRIVER,
                                                      task="CALIBRATE")), "ACC")
         self.assertTrue(report["calibration"])
@@ -408,17 +513,6 @@ class TestRust(Verdicts):
         self.assertIn("exit code 101", report["runtime_error"])
         self.assertIn("boom", report["runtime_error"])
         self.assertEqual(report["failed_testcase"]["reason"], "exit code 101: panic")
-
-    def test_recursive_dfs_of_depth_100000_fits_a_128_mb_budget(self):
-        solution = ("fn depth(adj: &[Vec<usize>], u: usize, p: usize) -> usize {\n"
-                    "    let frame = std::hint::black_box([0u8; 256]);\n"
-                    "    let mut best = 0;\n"
-                    "    for &v in &adj[u] { if v != p { best = best.max(depth(adj, v, u)); } }\n"
-                    "    best + 1 + frame[0] as usize\n}\n"
-                    "pub fn f() -> i32 {\n    let n = 100_000;\n    let mut adj = vec![Vec::new(); n];\n"
-                    "    for i in 1..n { adj[i - 1].push(i); adj[i].push(i - 1); }\n"
-                    "    if depth(&adj, 0, usize::MAX) == n { 42 } else { 0 }\n}\n")
-        self.verdict(executor.run_job(**job("rust", solution, RUST_DRIVER, memory_limit=128)), "ACC")
 
 
 class TestPythonVerdicts(Verdicts):

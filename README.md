@@ -22,7 +22,8 @@ time fields below.
 - **Test outcomes** (in `test_results` / `failed_testcase`): each carries
   `time_ms`, the judged time (ADR-0006: the host clock over its jail, less an
   empty jail's), and each that failed on an error or a limit a `reason` (`exit code 1`,
-  `exit code 1: IndexError`, `signal SIGABRT: std::out_of_range`, `signal SIGSEGV`,
+  `exit code 1: IndexError`, `exit code 1: stack limit exceeded`,
+  `signal SIGABRT: std::out_of_range`, `signal SIGSEGV`,
   `forbidden syscall`, `cpu time limit exceeded`, `wall time limit exceeded`,
   `no answer written`, `answer limit exceeded`, ...). `actual_output` is the
   answer as written, possibly several lines; `std_output` is everything printed.
@@ -101,7 +102,7 @@ OS, Redis and Docker share another.
 | Memory / MLE | executor polls the jail cgroup's usage and kills past the limit (gVisor accounts memory but does not enforce it) |
 | Processes / fork bombs | cgroup `pids.max` + `rlimit_nproc` |
 | Output / disk | output cap + `rlimit_fsize`; a jail's `/tmp` counts against its memory |
-| rlimits | every one set per phase; run-phase stack = memory limit, so deep recursion works |
+| rlimits | every one set per phase; a 64 MB run-phase stack in every language (Java, Go, JavaScript and Python size theirs to match), so deep recursion works and is the same everywhere |
 | Syscalls (user code) | seccomp allowlist `sandbox/run.kafel`: unlisted → `ENOSYS`, dangerous (ptrace, mount, unshare, bpf, ...) → killed, threads only (`fork` → `EAGAIN`), no sockets, `ioctl` allowlist on all 64 bits |
 | Syscalls (compiler) | `sandbox/compile.kafel`: the same, plus process creation (never new namespaces) for `cc1`/`as`/`ld` |
 

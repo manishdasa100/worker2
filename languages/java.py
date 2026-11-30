@@ -1,7 +1,7 @@
 import os
 from typing import List
 
-from languages.base import BaseLanguage, SHARED_LIBS, Toolchain
+from languages.base import BaseLanguage, SHARED_LIBS, STACK_MB, Toolchain
 
 JAVA_PATH = os.environ.get("JAVA_PATH", "/usr/lib/jvm/java-21-openjdk-amd64/bin/java")
 JAVAC_PATH = os.path.join(os.path.dirname(JAVA_PATH), "javac")
@@ -28,6 +28,7 @@ class JavaLanguage(BaseLanguage):
     memory_baseline_mb = 192
     oom_error_markers = ("java.lang.OutOfMemoryError",)   # heap death below cgroup limit, exit 1
     error_name_pattern = r'^Exception in thread "[^"]*" ([\w.$]+)'
+    stack_overflow_pattern = r'^Exception in thread "[^"]*" java\.lang\.StackOverflowError\b'
 
     @property
     def name(self) -> str:
@@ -50,10 +51,19 @@ class JavaLanguage(BaseLanguage):
         # (/sys isn't mounted), so set it explicitly.
         # SerialGC + one processor: no GC/JIT thread pools sized to the host's
         # cores, so CPU time and startup memory belong to the solution.
+        # -Xss: the 64 MB stack (STACK_MB) for main, which the launcher runs in a thread of
+        # that size, and for every thread that asks for no size of its own.
+        # No reserved stack zone (JEP 270: spare stack for java.util.concurrent's critical
+        # sections). With it, a stack overflow unwinding through compiled frames keeps ~80
+        # bytes of thread arena per frame until caught: 64 MB of frames took 309 MB more and
+        # 2.5 s to unwind, so endless recursion was Memory Limit Exceeded at a 128 MB budget.
+        # Without it, 0.8 s and only the stack's own memory (native memory tracking, under
+        # gVisor and natively, 2026-12-01). The cost: a program that overflows inside a lock's
+        # critical section and catches the error may find the lock broken.
         return [
             JAVA_PATH,
             "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=1", "-XX:-UsePerfData",
-            "-Xms8m", f"-Xmx{memory_limit_mb}m",
+            "-Xms8m", f"-Xmx{memory_limit_mb}m", f"-Xss{STACK_MB}m", "-XX:StackReservedPages=0",
             "-XX:MaxMetaspaceSize=64m",
             "-cp", "/code", "Main",
         ]

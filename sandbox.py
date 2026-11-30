@@ -7,7 +7,7 @@ isolates it, and returns timing/memory/exit facts.
 
 Two profiles share one invocation path:
   * run     — user code. Code dir read-only, seccomp allowlist with threads
-              only (sandbox/run.cfg, run.kafel), stack limit = memory limit.
+              only (sandbox/run.cfg, run.kafel), a 64 MB stack in every language.
               This is the TLE/MLE-judged path.
   * compile — the compiler. Code dir READ-WRITE (it emits the binary/classes),
               not wrapped, the allowlist plus process creation
@@ -212,7 +212,7 @@ class NsjailSandbox:
     # ---- shared invocation --------------------------------------------------
 
     def _build_command(self, command, code_dir, toolchain, *, config_path, backstop_s,
-                       writable, log_file, stats_dir, stack_mb) -> List[str]:
+                       writable, log_file, stats_dir) -> List[str]:
         mount_flag = "--bindmount" if writable else "--bindmount_ro"
         identity = f"{JAIL_USER}:{self.config.jail_uid}:1"
         cmd = [
@@ -223,8 +223,6 @@ class NsjailSandbox:
             "--rlimit_cpu", str(backstop_s),
             "--time_limit", str(backstop_s),
         ]
-        if stack_mb:
-            cmd += ["--rlimit_stack", str(stack_mb)]
         for path in toolchain.mounts:
             cmd += ["--bindmount_ro", path]
         for var in toolchain.env:
@@ -270,7 +268,6 @@ class NsjailSandbox:
             command, code_dir, toolchain, config_path=config_path, backstop_s=backstop_s,
             writable=writable,
             log_file=log_path, stats_dir=stats_dir,
-            stack_mb=memory_limit if measure else None,   # the compile stack is compile.cfg's
         )
         logger.debug("nsjail: %s", " ".join(nsjail_cmd))
 
