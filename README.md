@@ -176,7 +176,8 @@ per language and the timing checks) at startup, and again every
 checks run, every `SELF_TEST_INTERVAL_S`: the rest proves what can change only
 when the container restarts. The timing checks time a fixed CPU loop of about
 300 ms ten times in a run jail (ADR-0006), and the executor is not ready while
-one fails. Its `ready` report shows the numbers under `timing`.
+one fails. Its `ready` report shows the numbers under `timing`. A run that loses
+the host clock goes again as soon as the clock is back, not an interval later.
 
 - `timing_spread`: the median judged time is within `TIMING_SPREAD_PERCENT`
   (default 5) of the fastest.

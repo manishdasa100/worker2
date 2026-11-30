@@ -28,7 +28,8 @@ every SELF_TEST_INTERVAL_S until it passes. After that only its timing checks
 run every SELF_TEST_INTERVAL_S, and `ready` combines the startup results with
 the latest timing results: `ran_at` stays the full run's, `timing.ran_at` is
 the latest timing run's. Each run holds the same lock as jobs, so it never runs
-beside one, and waits for the host clock first, without the lock.
+beside one, and waits for the host clock first, without the lock. A run that
+loses the clock goes again once the clock is back, not an interval later.
 
     python3 executor.py      # config from the environment (see Dockerfile)
 """
@@ -130,13 +131,17 @@ class Executor:
             # The self-test judges time on the host clock, and the consumer may connect
             # after this socket appears. Without the clock no job runs, so none waits.
             await self.clock.wait()
+            drops = self.clock.drops
             async with self._one_job:
                 if startup is None:
                     self.report = await self_test(self.judge)
                     startup = self.report if self.report["ready"] else None
                 else:
                     self.report = await timing_self_test(self.judge, startup)
-            await asyncio.sleep(SELF_TEST_INTERVAL_S)
+            # A run that lost the clock says nothing about the worker: it goes again
+            # once the clock is back, not an interval later.
+            if self.clock.drops == drops:
+                await asyncio.sleep(SELF_TEST_INTERVAL_S)
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:

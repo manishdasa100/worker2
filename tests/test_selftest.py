@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -146,6 +147,26 @@ class TestHostClock(ExecutorCase):
             response = running.result()
         self.assertEqual(response["status"], "FAILED", response)
         self.assertIn("host clock", response["error"])
+
+
+class TestClockLostInATimingRun(ExecutorCase):
+    INTERVAL_S = 60     # long enough that the scheduled run can't pass for the retry
+    docker_args = ("-e", f"SELF_TEST_INTERVAL_S={INTERVAL_S}")
+    require_ready = True
+
+    def test_the_run_goes_again_once_the_clock_is_back_not_an_interval_later(self):
+        timing = self.executor.ready()["timing"]
+        # The next run starts INTERVAL_S after this one ended; it takes about 9 s.
+        ends = datetime.fromisoformat(timing["ran_at"]).timestamp()
+        time.sleep(max(0, ends + self.INTERVAL_S + 3 - time.time()))
+        silent = self.executor.stop_clock()
+        time.sleep(2)       # past CLOCK_TIMEOUT_S, so a reading in the run fails
+        silent.close()
+        self.executor.serve_clock()
+        deadline = time.monotonic() + 30
+        while not ((report := self.executor.ready())["ready"] and report["timing"] != timing):
+            self.assertLess(time.monotonic(), deadline, f"no timing run passed since the drop: {failing(report)}")
+            time.sleep(0.5)
 
 
 class TestWeakenedRunPolicy(ExecutorCase):
