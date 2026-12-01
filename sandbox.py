@@ -24,18 +24,19 @@ fill the disk and nothing a job writes reaches the next one.
 Runs as root inside the executor's runsc container (ADR-0003). nsjail joins a
 fresh per-jail cgroup before exec; while it runs, a watchdog polls about every
 10 ms and kills the jail past its time limit plus the overshoot its caller gives,
-its wall limit (2 x limit + 1 s) or its memory limit (gVisor accounts memory but
-does not enforce it), tracking the memory peak. The run phase's time limit is on
-the judged time (ADR-0006): the host clock (`clock`, executor.HostClock) over the
-jail. The compile phase's, which only stops compile bombs, is on gVisor's CPU
-count and has no overshoot. A run past its time limit is Time Limit Exceeded
-whatever ended it; the judge runs one that ended inside the overshoot again
-(ticket 23). Anything that stops the watchdog kills the jail and raises: the job
-is then a worker failure.
+its wall limit (2 x limit + 1 s unless its caller gives one) or its memory limit
+(gVisor accounts memory but does not enforce it), tracking the memory peak. The
+time limit is on the judged time (ADR-0006), in both phases: the host clock
+(`clock`, executor.HostClock) over the jail. The compile phase has no overshoot,
+and the judge shares one time and one wall budget across its compile commands. A run past
+its time limit is Time Limit Exceeded whatever ended it; the judge runs one that
+ended inside the overshoot again (ticket 23). Anything that stops the watchdog
+kills the jail and raises: the job is then a worker failure.
 
 nsjail's rlimit_cpu (on gVisor's CPU count) and time_limit (wall) are backstops
 for a stuck watchdog, both a second above the wall limit: at least 2x above every
-time limit (tools/measure_backstops.py). If nsjail itself hangs, an outer timeout
+time limit (tools/measure_backstops.py). gVisor's count, read from the jail's
+cgroup, decides only whether rlimit_cpu acted. If nsjail itself hangs, an outer timeout
 kills the whole jail, nsjail too, waits at most KILL_WAIT_S for nsjail, and
 raises. Every failure after the jail's cgroup exists raises; only nsjail's own
 log can make a run's setup_failed.
@@ -102,6 +103,14 @@ _NSJAIL_EXIT = re.compile(r"\) (?:exited with status: \d+|terminated with signal
 _NSJAIL_LAUNCH_FAILED = "Launching child process failed"
 
 
+def wall_limit_for(time_limit_ms: int) -> int:
+    """The wall limit that goes with a time limit: only a program that waits reaches it."""
+    # ponytail: a program that makes system calls nonstop reaches this before its judged
+    # limit above ~4.5 s, and before the end of its overshoot above ~2.25 s (judged/wall
+    # 0.45 on the dev box, ticket 29); 3x + 1 s would cover it (32).
+    return 2 * time_limit_ms + 1000
+
+
 @contextmanager
 def workspace() -> Iterator[str]:
     """
@@ -147,9 +156,8 @@ class SandboxResult:
     # Raw components (CALIBRATE reports all of them)
     wall_ms: int = 0
     driver_ms: Optional[int] = None
-    cpu_ms: int = 0              # gVisor's CPU count
-    # What the time limit is judged on. Run phase: the judged time, the host clock
-    # after the jail less before it, less an empty jail's. Compile phase: cpu_ms.
+    # What the time limit is judged on: the judged time, the host clock after the
+    # jail less before it, less an empty jail's.
     time_ms: int = 0
     answer: Optional[str] = None   # what the driver wrote to the answer file; None if it wrote none
     answer_exceeded: bool = False  # the answer file passed ANSWER_LIMIT_BYTES
@@ -159,11 +167,10 @@ class NsjailSandbox:
     def __init__(self, config: SandboxConfig, output_limit_bytes: int):
         self.config = config
         self.output_limit_bytes = output_limit_bytes
-        # The host clock (executor.HostClock): the run phase judges time on it.
+        # The host clock (executor.HostClock): both phases judge time on it.
         self.clock = None
         # What an empty jail costs (nsjail and jail setup), measured by the self-test.
         # Subtracted from every reading, so limits and reports are the program's own.
-        self.overhead_cpu_ms = 0
         self.overhead_time_ms = 0
         self.overhead_memory_bytes = 0
         # The executor's progress timer between two jails, in s (ticket 28). Set only by the
@@ -194,7 +201,7 @@ class NsjailSandbox:
             overshoot_ms=overshoot_ms,
             memory_limit=memory_limit,
             writable=False,
-            measure=True,
+            run_phase=True,
         )
 
     async def compile(
@@ -204,21 +211,24 @@ class NsjailSandbox:
         toolchain,
         time_limit_ms: int,
         memory_limit: int,
+        wall_limit_ms: Optional[int] = None,
     ) -> SandboxResult:
         """
         Run the compiler in the writable compile profile. No network, only the
         toolchain + code dir visible, cgroup-bounded. Output lands in code_dir
-        for the run profile to use read-only afterwards.
+        for the run profile to use read-only afterwards. wall_limit_ms defaults
+        to 2 x time_limit_ms + 1 s.
         """
         return await self._invoke(
             command, code_dir, toolchain,
             config_path=self.config.compile_config_path,
             stdin_data="",
             time_limit_ms=time_limit_ms,
+            wall_limit_ms=wall_limit_ms,
             overshoot_ms=0,
             memory_limit=memory_limit,
             writable=True,
-            measure=False,
+            run_phase=False,
         )
 
     # ---- shared invocation --------------------------------------------------
@@ -247,15 +257,15 @@ class NsjailSandbox:
         return cmd
 
     async def _invoke(self, command, code_dir, toolchain, *, config_path, stdin_data,
-                      time_limit_ms, overshoot_ms, memory_limit, writable, measure) -> SandboxResult:
-        # ponytail: a program that makes system calls nonstop reaches this before its judged
-        # limit above ~4.5 s, and before the end of its overshoot above ~2.25 s (judged/wall
-        # 0.45 on the dev box, ticket 29); 3x + 1 s would cover it (32).
-        wall_limit_ms = 2 * time_limit_ms + 1000
+                      time_limit_ms, overshoot_ms, memory_limit, writable, run_phase,
+                      wall_limit_ms=None) -> SandboxResult:
+        if wall_limit_ms is None:
+            wall_limit_ms = wall_limit_for(time_limit_ms)
         # The watchdog enforces both limits to the ms. nsjail's whole-second rlimit_cpu
         # and time_limit are backstops a second above the wall limit, so above the end
-        # of any overshoot config.py allows.
-        backstop_s = math.ceil(wall_limit_ms / 1000) + 1
+        # of any overshoot config.py allows. A compile command given less wall time keeps
+        # them as high as its time limit's own wall limit: at least 2x above that limit.
+        backstop_s = math.ceil(max(wall_limit_ms, wall_limit_for(time_limit_ms)) / 1000) + 1
         # Outer timeout sits above nsjail's wall backstop; if it fires nsjail itself hung.
         outer = backstop_s + 10
         if self.between_jails_s:
@@ -273,7 +283,7 @@ class NsjailSandbox:
 
         stats_dir = ""
         stats_path = ""
-        if measure:
+        if run_phase:
             # Beside the code dir, so the workspace's cap bounds what the program writes here.
             stats_dir = tempfile.mkdtemp(prefix="stats_", dir=os.path.dirname(code_dir))
             os.chown(stats_dir, jail_uid, jail_uid)
@@ -293,16 +303,14 @@ class NsjailSandbox:
         watchdog_error = None   # what stopped the watchdog, if anything did
         peak_bytes = 0
         memory_bytes = memory_limit * 1024 * 1024
-        base_cpu_ms, base_time_ms = self.overhead_cpu_ms, self.overhead_time_ms
+        base_time_ms = self.overhead_time_ms
         base_bytes = self.overhead_memory_bytes
         started_ns = 0
         process = None
         watcher = None
 
         async def time_used_ms() -> int:
-            """The time so far that the limit holds: the judged time, or gVisor's CPU count when compiling."""
-            if not measure:
-                return run_cgroup.cpu_time_ms() - base_cpu_ms
+            """The judged time so far."""
             return (await self.clock.read_ns() - started_ns) // 1_000_000 - base_time_ms
 
         def kill_jail(reason=None, spare_nsjail=True):
@@ -338,8 +346,7 @@ class NsjailSandbox:
 
         start = time.monotonic()
         try:
-            if measure:
-                started_ns = await self.clock.read_ns()
+            started_ns = await self.clock.read_ns()
             process = await asyncio.create_subprocess_exec(
                 *nsjail_cmd,
                 stdin=asyncio.subprocess.PIPE,
@@ -354,10 +361,10 @@ class NsjailSandbox:
             # its head (the first error) and is never fatal. Both pipes are read to
             # EOF so the program can't block on a full pipe.
             cap = self.output_limit_bytes
-            kill = (lambda: kill_jail("output")) if measure else None
+            kill = (lambda: kill_jail("output")) if run_phase else None
             stdout_b, stderr_b, _, _ = await asyncio.wait_for(asyncio.gather(
                 self._drain(process.stdout, cap, kill_past=cap, kill=kill),
-                self._drain(process.stderr, cap, tail=measure,
+                self._drain(process.stderr, cap, tail=run_phase,
                             kill_past=cap * STDERR_FLOOD_FACTOR, kill=kill),
                 self._feed(process.stdin, stdin_data.encode("utf-8")),
                 process.wait()), timeout=outer)
@@ -378,7 +385,7 @@ class NsjailSandbox:
             exit_code = process.returncode or 0
             driver_ms = self._read_driver_ms(stats_path)
             answer_b = None
-            if measure and (f := self._open_jail_file(os.path.join(stats_dir, ANSWER_FILENAME))):
+            if run_phase and (f := self._open_jail_file(os.path.join(stats_dir, ANSWER_FILENAME))):
                 with f:
                     answer_b = f.read(ANSWER_LIMIT_BYTES + 1)
             exits = list(_NSJAIL_EXIT.finditer(nsjail_log))
@@ -386,8 +393,6 @@ class NsjailSandbox:
             # Signal never comes from exit_code (a program may exit 139 itself).
             jail_signal = exits[-1].group(1) if exits else None
             signal = int(jail_signal) if jail_signal else None
-            raw_cpu_ms = run_cgroup.cpu_time_ms()
-            cpu_ms = max(0, raw_cpu_ms - base_cpu_ms)
 
             # A watchdog kill decides alone. Otherwise, in the spec's order: nsjail's
             # wall backstop, a forbidden syscall, then a run past its time limit,
@@ -401,9 +406,10 @@ class NsjailSandbox:
                 time_limit_hit = "wall"
             elif signal != SIGSYS and time_ms > time_limit_ms:
                 time_limit_hit = "cpu"
-            elif signal == SIGKILL and raw_cpu_ms >= backstop_s * 1000:
+            elif signal == SIGKILL and run_cgroup.cpu_time_ms() >= backstop_s * 1000:
                 # rlimit_cpu acted under the time limit: gVisor's count ran more than
-                # 2x the judged time, and no verdict would be right.
+                # 2x the judged time, and no verdict would be right. Only gVisor's count
+                # tells this from the program's own SIGKILL (ticket 30).
                 raise RuntimeError(f"nsjail's rlimit_cpu ({backstop_s} s of gVisor's CPU) acted at "
                                    f"{time_ms} ms judged, under the {time_limit_ms} ms limit")
             else:
@@ -420,7 +426,7 @@ class NsjailSandbox:
                 runtime_ms=runtime_ms, signal=signal,
                 peak_memory_mb=math.ceil(peak_bytes / (1024 * 1024)), peak_memory_bytes=peak_bytes,
                 wall_ms=elapsed_ms,
-                driver_ms=driver_ms, cpu_ms=cpu_ms, time_ms=time_ms,
+                driver_ms=driver_ms, time_ms=time_ms,
                 setup_failed=setup_failed, output_exceeded=kill_reason == "output",
                 answer=None if answer_b is None else answer_b[:ANSWER_LIMIT_BYTES].decode("utf-8", errors="replace"),
                 answer_exceeded=answer_b is not None and len(answer_b) > ANSWER_LIMIT_BYTES,

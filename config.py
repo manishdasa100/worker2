@@ -94,8 +94,11 @@ class ExecutionConfig:
     # --- Sandboxed compilation (NEW in worker2) ---
     # The compiler runs inside a jail with only the toolchain + code dir
     # visible and no network, so a malicious source can't read host files at
-    # compile time or exhaust host RAM. These bound that jail.
-    compile_timeout: int = 30             # CPU-seconds for the compile step
+    # compile time or exhaust host RAM. These bound its jails.
+    # Seconds of judged time (host clock) for the whole compile phase, all its compile
+    # commands together; its wall limit is 2 x that + 1 s. At least 3x the slowest
+    # compile (tools/measure_compiles.py).
+    compile_timeout: int = 30
     compile_memory_limit: int = 768       # MB for the compile jail (rustc/javac are hungry)
 
     # --- CALIBRATE task ---

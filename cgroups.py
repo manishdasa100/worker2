@@ -79,6 +79,7 @@ class JailCgroup:
         return int(self._read("memory", "memory.usage_in_bytes"))
 
     def cpu_time_ms(self) -> int:
+        """gVisor's CPU count. It decides only whether nsjail's rlimit_cpu acted (sandbox.py)."""
         return int(self._read("cpuacct", "cpuacct.usage")) // 1_000_000     # ns
 
     def kill(self, spare: Optional[int] = None) -> None:

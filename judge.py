@@ -33,7 +33,7 @@ from models import (
     TestCaseResult,
     TestStatus,
 )
-from sandbox import NsjailSandbox, SandboxResult, workspace
+from sandbox import NsjailSandbox, SandboxResult, wall_limit_for, workspace
 
 logger = logging.getLogger(__name__)
 
@@ -150,19 +150,25 @@ class Judge:
     async def _compile(self, lang, code_dir: str) -> CompileOutcome:
         """
         Compile inside the jail (no host FS, no network, cgroup-bounded), one jail
-        per compile command, sharing one compile CPU limit. Maps the first failing
-        command's sandbox result to a compile verdict:
+        per compile command. The commands share one time budget, COMPILE_TIMEOUT of
+        judged time, and one wall budget, 2 x that + 1 s: each gets what is left, and
+        none starts once either is spent. Maps the first failing command's sandbox
+        result to a compile verdict:
           no commands       -> nothing to compile, trivially ok
           time_limit_hit    -> compile time limit (likely a compile bomb)
           oom_killed        -> compile exceeded its memory limit
           exit != 0         -> compiler diagnostics (stderr, else stdout: Go's compiler prints there)
         """
         started = time.monotonic()
-        compile_cpu_left_ms = self.config.execution.compile_timeout * 1000
+        time_left_ms = self.config.execution.compile_timeout * 1000
+        wall_end = started + wall_limit_for(time_left_ms) / 1000
         for command in lang.compile_commands():
+            wall_left_ms = int((wall_end - time.monotonic()) * 1000)
+            if time_left_ms <= 0 or wall_left_ms <= 0:     # the commands before used it all
+                return CompileOutcome(False, "Compilation timed out", int((time.monotonic() - started) * 1000))
             sr = await self.sandbox.compile(
                 command=command, code_dir=code_dir, toolchain=lang.compile_toolchain,
-                time_limit_ms=compile_cpu_left_ms,
+                time_limit_ms=time_left_ms, wall_limit_ms=wall_left_ms,
                 memory_limit=self.config.execution.compile_memory_limit,
             )
             compile_ms = int((time.monotonic() - started) * 1000)
@@ -177,7 +183,7 @@ class Judge:
             if sr.exit_code != 0:
                 msg = (sr.stderr or sr.stdout or "Compilation error").strip()
                 return CompileOutcome(False, msg[: self.config.execution.max_output_bytes], compile_ms)
-            compile_cpu_left_ms = max(1, compile_cpu_left_ms - sr.cpu_ms)
+            time_left_ms -= sr.time_ms
         return CompileOutcome(ok=True, compile_ms=int((time.monotonic() - started) * 1000))
 
     # ---- main entry ---------------------------------------------------------
