@@ -31,10 +31,19 @@ the latest timing run's. Each run holds the same lock as jobs, so it never runs
 beside one, and waits for the host clock first, without the lock. A run that
 loses the clock goes again once the clock is back, not an interval later.
 
+The progress timer (ticket 28) bounds the lock: while it is held, the executor
+exits, after logging every thread's stack, unless each jail starts within
+BETWEEN_JAILS_TIMEOUT_S of the last and ends within its own bound (sandbox.py).
+faulthandler's timer is a thread of its own, so it acts while the event loop is
+blocked too. The restart policy starts the executor again, and the consumer
+delivers its job again, as after a crash.
+
     python3 executor.py      # config from the environment (see Dockerfile)
 """
 import asyncio
+import contextlib
 import dataclasses
+import faulthandler
 import json
 import logging
 import os
@@ -122,6 +131,7 @@ class Executor:
     def __init__(self, judge: Judge):
         self.judge = judge
         self.clock = judge.sandbox.clock = HostClock()
+        judge.sandbox.between_jails_s = judge.config.execution.between_jails_timeout_s
         self._one_job = asyncio.Lock()
         self.report = not_ready("the first self-test has not finished")
 
@@ -132,7 +142,7 @@ class Executor:
             # after this socket appears. Without the clock no job runs, so none waits.
             await self.clock.wait()
             drops = self.clock.drops
-            async with self._one_job:
+            async with self._holding_lock():
                 if startup is None:
                     self.report = await self_test(self.judge)
                     startup = self.report if self.report["ready"] else None
@@ -178,7 +188,7 @@ class Executor:
             logger.warning("Malformed request: %s", e)
             return failed(f"malformed run_job message: {e}")
 
-        async with self._one_job:
+        async with self._holding_lock():
             readiness = await self.readiness()
             if not readiness["ready"]:
                 failing = ", ".join(c["name"] for c in readiness["checks"] if not c["ok"])
@@ -199,6 +209,16 @@ class Executor:
         if report.status_code in WORKER_FAILURE_CODES:
             return failed(report.internal_error or report.status_msg)
         return {"status": "COMPLETED", "report": dataclasses.asdict(report)}
+
+    @contextlib.asynccontextmanager
+    async def _holding_lock(self):
+        """The job lock, with the progress timer running while it is held."""
+        async with self._one_job:
+            faulthandler.dump_traceback_later(self.judge.sandbox.between_jails_s, exit=True)
+            try:
+                yield
+            finally:
+                faulthandler.cancel_dump_traceback_later()
 
     async def readiness(self) -> dict:
         """The latest self-test, with the host clock checked now: it can drop between self-tests."""

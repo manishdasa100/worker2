@@ -55,6 +55,8 @@ def validate_config(config: WorkerConfig) -> None:
         errors.append("REDIS_HOST is required")
     if not config.executor_sockets:
         errors.append("EXECUTOR_SOCKETS needs at least one executor socket")
+    if config.missed_ready_checks < 1:
+        errors.append("MISSED_READY_CHECKS must be >= 1")
     for label, val in (("REDIS_STREAM_KEY", config.redis.stream_key),
                        ("REDIS_CONSUMER_GROUP", config.redis.consumer_group),
                        ("REDIS_RESULT_STREAM_KEY", config.redis.result_stream_key),

@@ -88,6 +88,8 @@ class ExecutionConfig:
     # jail's: more means something else ran on the slot's core. Dev box: 1.1-1.3 alone,
     # 2.3-2.7 with a hog on the core (ticket 24).
     dedicated_core_ratio: float = 1.5
+    # The executor exits when a job or self-test goes this long between two jails (ticket 28).
+    between_jails_timeout_s: int = 30
 
     # --- Sandboxed compilation (NEW in worker2) ---
     # The compiler runs inside a jail with only the toolchain + code dir
@@ -112,6 +114,9 @@ class WorkerConfig:
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     max_consecutive_errors: int = 5       # Shut down after this many back-to-back loop errors
+    # A busy slot whose executor misses this many `ready` checks in a row is failed, and its
+    # job left for redelivery: a live executor answers `ready` during a job (ticket 28).
+    missed_ready_checks: int = 3
     # Consumer: one executor socket per slot; the slot count is their number.
     executor_sockets: List[str] = field(default_factory=lambda: ["/run/codinglemons/slot1/executor.sock"])
 
@@ -136,6 +141,8 @@ def load_config(env_file: Optional[str]) -> WorkerConfig:
         OVERSHOOT_PERCENT, OVERSHOOT_MIN_MS    — the overshoot above a time limit
         SPEED_BASELINE_MS, SPEED_BASELINE_PERCENT, TIMING_SPREAD_PERCENT, DEDICATED_CORE_RATIO
                                                — the timing self-test's baseline and tolerances
+        BETWEEN_JAILS_TIMEOUT_S                — the executor's progress timer between two jails
+        MISSED_READY_CHECKS                    — the consumer's ready checks before it gives up a job
     NSJAIL_CONFIG_PATH (worker1's single profile) is still accepted as a
     fallback for the run profile.
 
@@ -212,6 +219,11 @@ def load_config(env_file: Optional[str]) -> WorkerConfig:
                          f"TIMING_SPREAD_PERCENT 0..100 and DEDICATED_CORE_RATIO 1..10, got "
                          f"{e.speed_baseline_ms}, {e.speed_baseline_percent}, {e.timing_spread_percent} "
                          f"and {e.dedicated_core_ratio}")
+    e.between_jails_timeout_s = _int("BETWEEN_JAILS_TIMEOUT_S", e.between_jails_timeout_s)
+    # The code waits up to 10 s between two jails (a self-test probe outside a jail, a CALIBRATE
+    # version command). Under that, the timer would restart a healthy executor, self-test and all.
+    if e.between_jails_timeout_s < 20:
+        raise SystemExit(f"[config] BETWEEN_JAILS_TIMEOUT_S must be at least 20, got {e.between_jails_timeout_s}")
     e.compile_timeout = _int("COMPILE_TIMEOUT", _int("COMPILATION_TIMEOUT", e.compile_timeout))
     e.compile_memory_limit = _int("COMPILE_MEMORY_LIMIT", e.compile_memory_limit)
     e.calibration_runs = _int("CALIBRATION_RUNS", e.calibration_runs)
@@ -223,6 +235,7 @@ def load_config(env_file: Optional[str]) -> WorkerConfig:
     e.calibration_memory_floor_mb = _int("CALIBRATION_MEMORY_FLOOR_MB", e.calibration_memory_floor_mb)
 
     c.max_consecutive_errors = _int("MAX_CONSECUTIVE_ERRORS", c.max_consecutive_errors)
+    c.missed_ready_checks = _int("MISSED_READY_CHECKS", c.missed_ready_checks)
     sockets = os.environ.get("EXECUTOR_SOCKETS")
     if sockets is not None:
         c.executor_sockets = [p.strip() for p in sockets.split(",") if p.strip()]

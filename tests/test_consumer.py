@@ -19,10 +19,11 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import redis as redis_client
+import consumer
 from config import load_config
 from consumer import Consumer
 from redis_io import RedisTransport
-from tests.stub_executor import StubExecutor, accepted, crash
+from tests.stub_executor import StubExecutor, accepted, crash, wedge
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -67,11 +68,13 @@ class ConsumerCase(unittest.IsolatedAsyncioTestCase):
     """Runs a consumer on throwaway keys against `slots` stub executors (none listening if not `stubbed`)."""
     slots = 1
     stubbed = True
+    sockets = ()                        # real executors' sockets, in place of the stubs' (test_hang)
     unready = ()                        # indexes of stubs that start out not ready
     autoclaim_min_idle_ms = 60000
 
     async def asyncSetUp(self):
         self.config, sockets_dir = seam_b_config(self.slots)
+        self.config.executor_sockets = list(self.sockets) or self.config.executor_sockets
         self.config.redis.autoclaim_min_idle_ms = self.autoclaim_min_idle_ms
         self.addCleanup(shutil.rmtree, sockets_dir, True)
         self.r = redis_for(self.config)
@@ -257,6 +260,60 @@ class TestCrashedExecutor(ConsumerCase):
         self.stubs[0].ready = True
         for job_id in ("job-crashed", "job-next"):
             self.assertEqual((await self.result(job_id))["status"], "COMPLETED")
+
+
+class TestWedgedExecutor(ConsumerCase):
+    autoclaim_min_idle_ms = 300
+
+    async def test_a_busy_slot_that_stops_answering_ready_is_failed_and_its_job_delivered_again(self):
+        stub = self.stubs[0]
+        stub.reply = wedge
+        self.submit(job_body("job-wedged"))
+        await until(lambda: stub.jobs)
+        wedged = time.monotonic()
+        stub.reply = accepted
+        checks, timeout = self.config.missed_ready_checks, consumer.READY_TIMEOUT_S
+        # Each check waits the whole timeout for an answer that never comes.
+        await until(lambda: stub.abandoned, timeout=(checks + 2) * timeout)
+        self.assertGreaterEqual(time.monotonic() - wedged, checks * timeout)
+        self.assertEqual(stub.abandoned, ["job-wedged"])
+
+        await asyncio.sleep(2.5)        # past the keep-alive's 2 s, and many times the job's min idle
+        entry, = self.r.xpending_range(self.config.redis.stream_key, self.config.redis.consumer_group, "-", "+", 1)
+        self.assertGreater(entry["time_since_delivered"], 2000)    # nothing touches it now
+        self.assertEqual(len(stub.jobs), 1)                         # the failed slot gets no work
+        self.assertFalse(self.r.exists(self.config.redis.result_stream_key))
+
+        stub.answering = True
+        self.assertEqual((await self.result("job-wedged"))["status"], "COMPLETED")
+        self.assertEqual([j["job_id"] for j in stub.jobs], ["job-wedged", "job-wedged"])
+
+    async def test_a_job_that_wedges_its_executor_every_time_fails_on_its_third_delivery(self):
+        stub = self.stubs[0]
+        stub.reply = wedge
+        self.submit(job_body("job-wedges"))
+        for given_up in (1, 2):
+            await until(lambda: len(stub.abandoned) == given_up,
+                        timeout=(self.config.missed_ready_checks + 2) * consumer.READY_TIMEOUT_S)
+            stub.answering = True       # restarted, and wedged again by the job's next delivery
+        result = await self.result("job-wedges")
+
+        self.assertEqual(result, {"job_id": "job-wedges", "status": "FAILED", "worker_type": "GVISOR_WORKER",
+                                  "error": "retries exhausted"})
+        self.assertEqual(len(stub.jobs), 2)                 # the third delivery is not run
+
+    async def test_a_draining_consumer_gives_up_a_wedged_job_too_and_exits(self):
+        stub = self.stubs[0]
+        stub.reply = wedge
+        self.submit(job_body("job-wedged-drain"))
+        await until(lambda: stub.jobs)
+        await until(self.beating)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+        await asyncio.wait_for(self.runner, (self.config.missed_ready_checks + 2) * consumer.READY_TIMEOUT_S)
+        self.assertEqual(stub.abandoned, ["job-wedged-drain"])
+        self.assertEqual(self.pending(), 1)                     # for another worker to reclaim
+        self.assertFalse(self.r.exists(self.config.redis.result_stream_key))
 
 
 class TestExecutorUnreachable(ConsumerCase):

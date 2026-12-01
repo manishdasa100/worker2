@@ -187,7 +187,14 @@ async def _checks(judge, report) -> None:
                 PROBE, *args, cwd="/tmp", env={"GOMAXPROCS": "1"}, preexec_fn=cgroup.join,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             peak = 0
+            # Bounded on its own, under the progress timer's (ticket 28): a probe that hangs
+            # fails the self-test, where the timer would restart the executor into it again.
+            deadline = time.monotonic() + CONTROL_TIMEOUT_S
             while process.returncode is None:
+                if time.monotonic() > deadline:
+                    process.kill()
+                    await process.wait()
+                    raise RuntimeError(f"the unjailed {args[0]} probe ran past {CONTROL_TIMEOUT_S} s")
                 peak = max(peak, cgroup.memory_bytes())
                 await asyncio.sleep(WATCHDOG_POLL_S)
             return cgroup.cpu_time_ms(), (await clock.read_ns() - started_ns) // 1_000_000, peak

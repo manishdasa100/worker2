@@ -11,7 +11,9 @@ executor.slow_clock(s):` answers each reading late. `with executor.hog():`
 keeps the executor's core busy from another container.
 
 Entering waits for the startup self-test and fails unless it passed; pass
-require_ready=False to inspect a failing one. docker_args go to `docker run`;
+require_ready=False to inspect a failing one. restart=True runs the container
+under production's restart policy instead of removing it when it stops, and
+wait_until_ready() waits out a restart. docker_args go to `docker run`;
 cpu is the CPU it is pinned to, slot 1's by default. SLOT_CPUS lists the slots'
 CPUs, slot 1's first (default 1,2). On the VM, set it to the hardware threads
 the slots run on (runbook section 5).
@@ -44,8 +46,9 @@ JOB_TIMEOUT_S = 300
 
 
 class ExecutorContainer:
-    def __init__(self, docker_args=(), require_ready=True, cpu=None):
+    def __init__(self, docker_args=(), require_ready=True, cpu=None, restart=False):
         self.docker_args = list(docker_args)
+        self.restart = restart
         # Slot 1's CPU, as in production; unpinned, JIT threads run in parallel
         # and CPU time outgrows wall time. A one-CPU box has only CPU 0.
         if cpu is None:
@@ -64,7 +67,8 @@ class ExecutorContainer:
                        check=True, stdout=subprocess.DEVNULL)
         self.container = subprocess.run(
             # SYS_ADMIN (gVisor's, not the host's) lets the executor mount each job's workspace.
-            ["docker", "run", "-d", "--rm", f"--runtime={RUNTIME}", "--network=none", "--cap-add=SYS_ADMIN",
+            ["docker", "run", "-d", "--restart=unless-stopped" if self.restart else "--rm",
+             f"--runtime={RUNTIME}", "--network=none", "--cap-add=SYS_ADMIN",
              f"--cpuset-cpus={self.cpu}",
              # Passed on when set here: a dev box too noisy for the 5% default sets it (README).
              "-e", "TIMING_SPREAD_PERCENT",
@@ -172,10 +176,29 @@ class ExecutorContainer:
             data = b""
             while chunk := s.recv(65536):
                 data += chunk
+        if not data:
+            raise ConnectionError("the executor closed the connection without answering")
         return json.loads(data)
 
     def ready(self) -> dict:
         return self.send(b'{"method": "ready"}\n')
+
+    def wait_until_ready(self, timeout=STARTUP_TIMEOUT_S + SELF_TEST_TIMEOUT_S) -> None:
+        """Until `ready` passes, through a restart: no socket, or one that closes unanswered."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if self.ready()["ready"]:
+                    return
+            except OSError:
+                pass
+            if time.monotonic() > deadline:
+                raise RuntimeError("the executor is not ready")
+            time.sleep(1)
+
+    def restarts(self) -> int:
+        return int(subprocess.run(["docker", "inspect", "-f", "{{.RestartCount}}", self.container],
+                                  check=True, capture_output=True, text=True).stdout)
 
     def run_job(self, **job) -> dict:
         return self.send(json.dumps({"method": "run_job", "job": job}).encode() + b"\n")

@@ -35,8 +35,9 @@ time fields below.
 - **Liveness**: key `executor:nsjail:heartbeat` (SET+EX, existence-gated). The
   backend only enqueues while it exists. Shared by all workers; never deleted.
   Refreshed only while at least one slot's executor reports ready.
-- **Retries**: a job delivered a third time (its executor died twice) is
-  published `FAILED` with error `retries exhausted` instead of being run again.
+- **Retries**: a job delivered a third time (its executor died, or stopped
+  answering, twice) is published `FAILED` with error `retries exhausted`
+  instead of being run again.
 - **Tasks**: `RUN_CODE` (run all, report each), `SUBMIT_CODE` (stop at first
   fail), `CALIBRATE` (measure a reference solution to derive a problem's limits).
   CALIBRATE's time fields are judged time (`reference_time_ms`,
@@ -81,6 +82,29 @@ peer: `SO_PEERCRED` gives runsc's gofer, and its `/proc/<pid>/cgroup` gives the
 scope. Without a working clock connection the executor isn't ready (the
 `host_clock` check, taken on every `ready` and before every job), and a job that
 loses the clock mid-run is a worker failure.
+
+**What bounds a job.** Each jail is bounded on its own: the watchdog's limits,
+nsjail's two backstops, and an outer timeout 10 s above them that kills the
+jail and waits at most 5 s for it (the CPU / TLE row below). All of those run
+on the executor's event loop, so two more bounds sit above them, one for each
+fault that stops an executor answering (ticket 28):
+
+- **A blocked event loop**, such as a system call that never returns. While the
+  executor holds a job or a self-test, a progress timer runs in a thread of its
+  own (`faulthandler`). Each jail sets it to the jail's outer timeout plus 15 s,
+  and between two jails it is `BETWEEN_JAILS_TIMEOUT_S` (default 30). When it
+  runs out, the executor logs every thread's stack and exits. Docker's restart
+  policy starts it again, and the job is delivered again, as after a crash.
+- **A wedged container**: gVisor itself is stuck, so even that thread stops. A
+  live executor answers `ready` during a job, and the consumer asks every slot
+  at each heartbeat interval, busy ones too. A busy slot that misses
+  `MISSED_READY_CHECKS` (default 3) checks in a row is failed until it answers
+  ready again, and its job is left unacked for redelivery. The consumer has no
+  Docker access, so a wedged container stays out until someone restarts it
+  (VM runbook, section 6).
+
+So a job that hangs every executor it reaches is published `FAILED`,
+`retries exhausted`, on its third delivery.
 
 ## Security model (defense in depth)
 
@@ -231,6 +255,9 @@ cp .env.example .env.dev    # Redis + EXECUTOR_SOCKETS
 
 # Seam A, two slots pinned to CPUs 1 and 2: whether a second slot is allowed
 .venv/bin/python -m unittest tests.test_slots
+
+# Seam A with a real consumer (Redis as for Seam B): a hung executor
+.venv/bin/python -m unittest tests.test_hang
 ```
 
 Every executor runs its full self-test (`selftest.py`, with the probe in
@@ -246,6 +273,11 @@ example `TIMING_SPREAD_PERCENT=20` on the VirtualBox dev box, whose median ran
 2–15% above its fastest. The VM runs it at the default. `SLOT_CPUS` (default
 `1,2`, slot 1's first) sets the CPUs Seam A pins its executors to; on the VM it
 names the slots' hardware threads (runbook section 5).
+
+`tests/test_hang.py` hangs an executor from outside its code. It freezes the
+container with `docker pause` mid-job, against a real consumer. And it swaps
+nsjail's log for a FIFO mid-jail, so the executor's own read of the log blocks
+its event loop.
 
 `tests/verdict_matrix.py` drives the judge in-process and is parked.
 `tests/test_adversarial.py` covers containment through Seam A: seccomp in both

@@ -40,11 +40,17 @@ kills the whole jail, nsjail too, waits at most KILL_WAIT_S for nsjail, and
 raises. Every failure after the jail's cgroup exists raises; only nsjail's own
 log can make a run's setup_failed.
 
+All of that runs on the executor's event loop, which a hung system call can stop
+(ticket 28). So each jail also sets the executor's progress timer (executor.py),
+which runs outside the loop, to the jail's outer timeout plus KILL_WAIT_S plus
+JAIL_MARGIN_S, and sets it back to between_jails_s once the jail is cleaned up.
+
 Every reading has an empty jail's own cost (overhead_*, measured by the
 containment self-test) taken off first. The jail runs as JAIL_USER, mapped to the slot's host uid
 (SandboxConfig.jail_uid), which owns nothing.
 """
 import asyncio
+import faulthandler
 import logging
 import math
 import os
@@ -85,6 +91,9 @@ SIGKILL = 9
 SIGSYS = 31
 # A process still there this long after SIGKILL will not go: a bound on the wait, not an expected time.
 KILL_WAIT_S = 5
+# A jail's progress timer is its outer timeout plus KILL_WAIT_S plus this: room for its setup and
+# cleanup, which take milliseconds, and the two host-clock readings, up to 1 s each (ticket 28).
+JAIL_MARGIN_S = 10
 
 # nsjail's reap line for the jail's direct child, the program. Absent, or with a
 # launch failure logged, means nsjail itself never got the command running: a
@@ -157,6 +166,9 @@ class NsjailSandbox:
         self.overhead_cpu_ms = 0
         self.overhead_time_ms = 0
         self.overhead_memory_bytes = 0
+        # The executor's progress timer between two jails, in s (ticket 28). Set only by the
+        # executor, which runs every jail under its job lock; None leaves the timer alone.
+        self.between_jails_s = None
 
     # ---- public API ---------------------------------------------------------
 
@@ -236,6 +248,19 @@ class NsjailSandbox:
 
     async def _invoke(self, command, code_dir, toolchain, *, config_path, stdin_data,
                       time_limit_ms, overshoot_ms, memory_limit, writable, measure) -> SandboxResult:
+        # ponytail: a program that makes system calls nonstop reaches this before its judged
+        # limit above ~4.5 s, and before the end of its overshoot above ~2.25 s (judged/wall
+        # 0.45 on the dev box, ticket 29); 3x + 1 s would cover it (32).
+        wall_limit_ms = 2 * time_limit_ms + 1000
+        # The watchdog enforces both limits to the ms. nsjail's whole-second rlimit_cpu
+        # and time_limit are backstops a second above the wall limit, so above the end
+        # of any overshoot config.py allows.
+        backstop_s = math.ceil(wall_limit_ms / 1000) + 1
+        # Outer timeout sits above nsjail's wall backstop; if it fires nsjail itself hung.
+        outer = backstop_s + 10
+        if self.between_jails_s:
+            faulthandler.dump_traceback_later(outer + KILL_WAIT_S + JAIL_MARGIN_S, exit=True)
+
         log_file = tempfile.NamedTemporaryFile(prefix="nsjail_log_", suffix=".txt", delete=False)
         log_path = log_file.name
         log_file.close()
@@ -254,14 +279,6 @@ class NsjailSandbox:
             os.chown(stats_dir, jail_uid, jail_uid)
             stats_path = os.path.join(stats_dir, STATS_FILENAME)
 
-        # ponytail: a program that makes system calls nonstop reaches this before its judged
-        # limit above ~4.5 s, and before the end of its overshoot above ~2.25 s (judged/wall
-        # 0.45 on the dev box, ticket 29); 3x + 1 s would cover it (32).
-        wall_limit_ms = 2 * time_limit_ms + 1000
-        # The watchdog enforces both limits to the ms. nsjail's whole-second rlimit_cpu
-        # and time_limit are backstops a second above the wall limit, so above the end
-        # of any overshoot config.py allows.
-        backstop_s = math.ceil(wall_limit_ms / 1000) + 1
         kill_at_ms = time_limit_ms + overshoot_ms   # the watchdog's judged-time kill
 
         nsjail_cmd = self._build_command(
@@ -331,9 +348,6 @@ class NsjailSandbox:
                 preexec_fn=run_cgroup.join,
             )
             watcher = asyncio.create_task(watchdog())
-            # Outer timeout sits above nsjail's wall backstop; if it fires
-            # nsjail itself hung.
-            outer = backstop_s + 10
             # Never buffer more than the cap. In the run phase stdout past the cap,
             # or a stderr flood, kills the jail (Output Limit Exceeded); stderr keeps
             # its tail, where tracebacks and memory markers are. Compiler output keeps
@@ -434,6 +448,8 @@ class NsjailSandbox:
             if stats_dir:
                 shutil.rmtree(stats_dir, ignore_errors=True)
             run_cgroup.remove()
+            if self.between_jails_s:
+                faulthandler.dump_traceback_later(self.between_jails_s, exit=True)
 
     @staticmethod
     async def _drain(stream, cap: int, *, tail=False, kill_past=0, kill=None) -> bytes:

@@ -5,9 +5,11 @@ the test says, with no jails, so consumer behaviour is tested fast and determini
     async with StubExecutor(path) as stub:
         stub.reply = lambda job: {"status": "FAILED", "error": "boom"}   # sync or async
         stub.reply = crash          # dies mid-job: the connection closes unanswered
+        stub.reply = wedge          # wedges mid-job: answers nothing, ready included, until `answering`
         stub.ready = False          # what `ready` reports
         ...
         stub.jobs     # every job received, in order
+        stub.abandoned  # ids of the jobs whose connection the consumer closed while wedged
         await stub.read_clock()   # a reading over the consumer's latest clock connection
         await stub.send_clock(b"x\n")   # anything else: the consumer's raw answer line
         stub.drop_clock()         # closes that connection
@@ -35,12 +37,26 @@ def crash(job: dict) -> dict:
     raise Crash
 
 
+class Wedge(Exception):
+    pass
+
+
+def wedge(job: dict) -> dict:
+    """
+    A reply that wedges the executor mid-job, as a frozen container would: it answers
+    neither this job nor any `ready` until the test sets `answering` again.
+    """
+    raise Wedge
+
+
 class StubExecutor:
     def __init__(self, path: str, ready: bool = True):
         self.path = path
         self.jobs = []
         self.reply = accepted
         self.ready = ready
+        self.answering = True   # False once wedged
+        self.abandoned = []
         self.clocks = []        # every clock connection the consumer opened: (reader, writer)
         self._server = None
 
@@ -74,6 +90,9 @@ class StubExecutor:
                 self.clocks.append((reader, writer))
                 return
             if message["method"] == "ready":
+                if not self.answering:
+                    await reader.read()     # until the consumer gives up
+                    return
                 response = {"ready": self.ready, "ran_at": "2026-01-01T00:00:00+00:00", "checks": []}
             else:
                 assert message["method"] == "run_job", message
@@ -85,6 +104,10 @@ class StubExecutor:
             await writer.drain()
         except Crash:
             pass
+        except Wedge:
+            self.answering = False
+            await reader.read()             # until the consumer closes the job's connection
+            self.abandoned.append(message["job"]["job_id"])
         finally:
             if all(writer is not w for _, w in self.clocks):
                 writer.close()

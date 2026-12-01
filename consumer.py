@@ -16,11 +16,14 @@ Readiness: every heartbeat_interval the consumer asks each slot's executor
 `ready` (its latest self-test). Only ready slots get work, and the heartbeat
 is refreshed only while at least one slot is ready. A slot whose executor
 fails a job counts as not ready until it next answers ready, so a dead or
-restarting executor can't drain the queue into unacked jobs.
+restarting executor can't drain the queue into unacked jobs. A live executor
+answers `ready` during a job too, so a busy slot that misses
+missed_ready_checks checks in a row is wedged (ticket 28): the consumer stops
+waiting for its job, as for a closed connection, and fails the slot.
 
 At-least-once: a job is acked only after its result is published. A publish
-failure, or an executor that dies, can't be reached, answers nonsense or
-refuses the job as not ready, leaves the job unacked, and XAUTOCLAIM
+failure, or an executor that dies, can't be reached, answers nonsense, stops
+answering or refuses the job as not ready, leaves the job unacked, and XAUTOCLAIM
 redelivers it. Its third delivery is published FAILED, "retries exhausted"
 (RedisTransport).
 """
@@ -31,6 +34,7 @@ import logging
 import signal
 import threading
 import time
+from typing import Optional
 
 import host_clock
 from config import WorkerConfig
@@ -43,9 +47,11 @@ logger = logging.getLogger(__name__)
 # at most) plus capped stdout and stderr (25 MiB), JSON-escaped at up to 2x.
 # ponytail: up to 256 MiB buffered per slot.
 MAX_RESPONSE_BYTES = 256 * 1024 * 1024
-# `ready` is answered without waiting for a job, so a slow answer means a sick
-# executor. It delays the beat, so it stays well inside the heartbeat TTL.
-READY_TIMEOUT_S = 2
+# `ready` is answered without waiting for a job, but it reads the host clock, behind
+# any reading the job is taking: up to 3 readings of up to 1 s (executor.CLOCK_TIMEOUT_S).
+# The slowest answer measured in the Seam A suites was 2.4 s, under a clock answering
+# 0.8 s late (ticket 28). It delays the beat, so it stays well inside the heartbeat TTL.
+READY_TIMEOUT_S = 5
 
 
 async def ask_executor(socket_path: str, message: dict) -> dict:
@@ -72,14 +78,14 @@ async def run_job(socket_path: str, job: ExecutionRequest) -> dict:
     return response
 
 
-async def is_ready(socket_path: str) -> bool:
-    """Whether the executor at socket_path answers `ready` with a passing self-test."""
+async def is_ready(socket_path: str) -> Optional[bool]:
+    """Whether the executor at socket_path answers `ready` with a passing self-test; None if it doesn't answer."""
     try:
         report = await asyncio.wait_for(ask_executor(socket_path, {"method": "ready"}), READY_TIMEOUT_S)
         return report.get("ready") is True
     except Exception as e:
         logger.debug("Executor at %s did not answer ready: %s", socket_path, e)
-        return False
+        return None
 
 
 class Consumer:
@@ -91,6 +97,8 @@ class Consumer:
         self._ready_slots: set = set()     # slots whose executor last answered ready
         self._failed_slots: set = set()    # slots whose executor failed since the last check began
         self._active_tasks: set = set()
+        self._job_tasks: dict = {}         # busy slot -> its job's task, until the executor answers
+        self._missed: dict = {}            # busy slot -> ready checks in a row it didn't answer
         self._last_check = float("-inf")   # -inf so the first cycle always checks
 
     async def start(self) -> None:
@@ -154,15 +162,23 @@ class Consumer:
         so a long job isn't duplicated.
         """
         job_id = job.job_id
+        self._job_tasks[slot] = asyncio.current_task()
         keepalive = asyncio.create_task(self._keepalive_loop(job))
         loop = asyncio.get_running_loop()
         executor_failed = False
         try:
             try:
                 response = await run_job(slot, job)
+            except asyncio.CancelledError:      # only _check_slots_and_beat cancels it: the slot is wedged
+                executor_failed = True
+                logger.error("[%s] Failed: executor at %s stopped answering ready", job_id, slot)
+                return                          # unacked, for redelivery
             except Exception:
                 executor_failed = True
                 raise
+            finally:            # answered or not, nothing is left to give up
+                del self._job_tasks[slot]
+                self._missed.pop(slot, None)
             await loop.run_in_executor(None, self._publish, job_id, response)
             # Ack only after a successful publish (skip-on-failure => redelivery).
             await loop.run_in_executor(None, self.transport.ack, job.stream_id, job_id)
@@ -207,7 +223,7 @@ class Consumer:
         At most once per heartbeat_interval: ask every slot's executor whether
         it is ready, then refresh the shared liveness key if any is. With none
         ready the key is left to expire, never deleted. A failed beat is retried
-        on the next loop cycle.
+        on the next loop cycle. A draining consumer still checks, but never beats.
         """
         if time.monotonic() - self._last_check < self.config.redis.heartbeat_interval:
             return
@@ -215,13 +231,22 @@ class Consumer:
         self._failed_slots.clear()
         slots = self.config.executor_sockets
         answers = await asyncio.gather(*(is_ready(s) for s in slots))
+        for s, answer in zip(slots, answers):
+            if s not in self._job_tasks or answer is not None:
+                self._missed.pop(s, None)
+                continue
+            self._missed[s] = self._missed.get(s, 0) + 1
+            if self._missed[s] >= self.config.missed_ready_checks:
+                logger.error("Executor at %s missed %d ready checks in a row during a job; giving it up",
+                             s, self._missed[s])
+                self._job_tasks[s].cancel()     # closes the connection; the slot fails (_handle_job)
         ready = {s for s, ok in zip(slots, answers) if ok} - self._failed_slots
         for s in ready - self._ready_slots:
             logger.info("Executor at %s is ready", s)
         for s in self._ready_slots - ready:
             logger.warning("Executor at %s is not ready; it gets no work", s)
         self._ready_slots = ready
-        if not ready:
+        if not ready or not self._running:     # a draining consumer takes no work
             return
         try:
             await asyncio.get_running_loop().run_in_executor(None, self.transport.beat)
@@ -247,5 +272,7 @@ class Consumer:
     async def _drain(self) -> None:
         if self._active_tasks:
             logger.info("Waiting for %d active task(s) to finish...", len(self._active_tasks))
-            await asyncio.gather(*self._active_tasks, return_exceptions=True)
+            while self._active_tasks:       # still checking, so a wedged slot's job is given up
+                await asyncio.wait(self._active_tasks, timeout=self.config.redis.block_ms / 1000)
+                await self._check_slots_and_beat()
             logger.info("All tasks finished")
