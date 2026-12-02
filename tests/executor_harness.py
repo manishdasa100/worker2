@@ -6,7 +6,9 @@ Seam A: a real executor container under runsc, reached only through its socket.
         executor.ready()                                  # -> the latest self-test report
 
 It serves the executor the host clock with the consumer's own code
-(host_clock.py), as in production; stop_clock() takes it away, and `with
+(host_clock.serve), from a thread here; the consumer runs it in a process per slot
+(ticket 31), which matters only while it parses a large response, and this harness
+parses none during a job. stop_clock() takes it away, and `with
 executor.slow_clock(s):` answers each reading late. `with executor.hog():`
 keeps the executor's core busy from another container.
 

@@ -8,9 +8,11 @@ everything Redis lives in RedisTransport, everything verdict in the executor.
 This module is the control flow: readiness, liveness, slots, in-flight
 keep-alive, draining, shutdown.
 
-Host clock: from start to shutdown, a thread per slot keeps a clock connection
+Host clock: from start to shutdown, a process per slot keeps a clock connection
 open to its executor and answers its readings (host_clock.py, ADR-0006). A
-thread, so a busy event loop never delays a reading.
+process, not a thread: a thread waits for the GIL, and json.loads keeps it for
+seconds on the largest response (ticket 31), past the executor's 1 s wait for a
+reading. A clock process that dies is started again at the next slot check.
 
 Readiness: every heartbeat_interval the consumer asks each slot's executor
 `ready` (its latest self-test). Only ready slots get work, and the heartbeat
@@ -32,7 +34,6 @@ import dataclasses
 import json
 import logging
 import signal
-import threading
 import time
 from typing import Optional
 
@@ -100,16 +101,22 @@ class Consumer:
         self._job_tasks: dict = {}         # busy slot -> its job's task, until the executor answers
         self._missed: dict = {}            # busy slot -> ready checks in a row it didn't answer
         self._last_check = float("-inf")   # -inf so the first cycle always checks
+        self._clocks = host_clock.Clocks(config.executor_sockets)
 
     async def start(self) -> None:
         logger.info("Consumer starting (slots=%d, consumer=%s)",
                     len(self._free_slots), self.config.redis.consumer_name)
         self.transport.ensure_group()
-        clock_stop = threading.Event()
-        for path in self.config.executor_sockets:
-            threading.Thread(target=host_clock.serve, args=(path, clock_stop),
-                             name=f"clock {path}", daemon=True).start()
+        try:
+            self._clocks.start()
+            await self._consume()
+            await self._drain()
+        finally:
+            self._clocks.stop()     # only now: a job still running reads its clock
+        self.transport.close()
 
+    async def _consume(self) -> None:
+        """Take jobs until a shutdown signal, or until too many errors in a row."""
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self._handle_shutdown)
@@ -150,10 +157,6 @@ class Consumer:
                     logger.critical("Too many consecutive errors (%d), shutting down", consecutive_errors)
                     break
                 await asyncio.sleep(min(2 ** consecutive_errors, 32))   # 2,4,8,16,32s
-
-        await self._drain()
-        clock_stop.set()
-        self.transport.close()
 
     async def _handle_job(self, job: ExecutionRequest, slot: str) -> None:
         """
@@ -228,6 +231,7 @@ class Consumer:
         if time.monotonic() - self._last_check < self.config.redis.heartbeat_interval:
             return
         self._last_check = time.monotonic()
+        self._clocks.revive()
         self._failed_slots.clear()
         slots = self.config.executor_sockets
         answers = await asyncio.gather(*(is_ready(s) for s in slots))

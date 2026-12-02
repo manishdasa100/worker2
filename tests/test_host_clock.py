@@ -1,8 +1,10 @@
 """
-The host clock's arithmetic (host_clock.cpu_ns) on a fake cgroup and /proc tree.
-The clock connection itself is tested through Seam B (tests/test_consumer.py)
-and Seam A (tests/test_selftest.py).
-    .venv/bin/python -m unittest tests.test_host_clock -v   (no Redis, no containers)
+The host clock's arithmetic (host_clock.cpu_ns) on a fake cgroup and /proc tree, and
+its readings while the consumer parses the largest response (ticket 31). The clock
+connection itself is tested through Seam B (tests/test_consumer.py) and Seam A
+(tests/test_selftest.py).
+    .venv/bin/python -m unittest tests.test_host_clock -v   (no Redis, no containers;
+                                                             about 1.5 GB of memory)
 """
 import os
 import shutil
@@ -13,6 +15,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import host_clock
+from executor import CLOCK_TIMEOUT_S
+from tools import measure_clock_parse
 
 
 def write(path, text):
@@ -54,6 +58,12 @@ class TestCount(unittest.TestCase):
     def test_an_unreadable_cgroup_raises(self):
         with self.assertRaises(OSError):
             host_clock.cpu_ns(self.cgroup, self.proc)
+
+
+class TestWhileTheConsumerParses(unittest.TestCase):
+    def test_a_reading_is_answered_in_time_while_the_consumer_parses_the_largest_response(self):
+        parse_s, slowest_s = measure_clock_parse.measure()
+        self.assertLess(slowest_s, CLOCK_TIMEOUT_S, f"the consumer read and parsed for {parse_s:.2f} s")
 
 
 if __name__ == "__main__":

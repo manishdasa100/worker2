@@ -16,8 +16,8 @@ or base-image upgrade:
     the wall limit (2 x limit + 1 s) first once this ratio drops below about 0.33.
 
 Runs a C program in the executor's own run jail, inside the executor image under
-runsc, pinned to slot 1's CPU (the first of SLOT_CPUS, default 1) and served the host clock from here as the
-consumer serves it. An empty run's judged time is taken off every judged time, as
+runsc, pinned to slot 1's CPU (the first of SLOT_CPUS, default 1) and served the host clock from a
+thread here, with the consumer's code (host_clock.serve). An empty run's judged time is taken off every judged time, as
 the self-test does for the executor. Needs Docker. tools/measure_compiles.py runs the
 same way, with on_host() and judge_with_clock() from here.
 """

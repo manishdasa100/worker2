@@ -140,6 +140,15 @@ class TestHostClock(ConsumerCase):
         await until(lambda: len(stub.clocks) == 2)      # and a new one opens
         self.assertIsInstance(await stub.read_clock(), int)
 
+    async def test_a_clock_process_that_dies_is_started_again(self):
+        stub = self.stubs[0]
+        await until(lambda: stub.clocks)
+        pid = stub.clock_pid()
+        self.assertNotEqual(pid, os.getpid(), "the clock is served from the consumer's own process")
+        os.kill(pid, signal.SIGKILL)
+        await until(lambda: len(stub.clocks) == 2)
+        self.assertIsInstance(await stub.read_clock(), int)
+
 
 class TestPublishing(ConsumerCase):
     async def test_a_job_is_run_on_the_executor_and_published_completed(self):

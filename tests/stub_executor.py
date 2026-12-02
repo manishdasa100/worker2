@@ -13,11 +13,14 @@ the test says, with no jails, so consumer behaviour is tested fast and determini
         await stub.read_clock()   # a reading over the consumer's latest clock connection
         await stub.send_clock(b"x\n")   # anything else: the consumer's raw answer line
         stub.drop_clock()         # closes that connection
+        stub.clock_pid()          # the pid of the process at the consumer's end of it
 """
 import asyncio
 import inspect
 import json
 import os
+import socket
+import struct
 
 
 def accepted(job: dict) -> dict:
@@ -82,6 +85,10 @@ class StubExecutor:
 
     def drop_clock(self) -> None:
         self.clocks[-1][1].close()
+
+    def clock_pid(self) -> int:
+        sock = self.clocks[-1][1].get_extra_info("socket")
+        return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
 
     async def _handle(self, reader, writer):
         try:

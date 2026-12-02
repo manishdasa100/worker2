@@ -50,7 +50,7 @@ time fields below.
 Consumer, on the host (holds the Redis credentials, no judging code):
 main.py        startup: config, validation, logging
 consumer.py    async loop: readiness, free-slot reads, run_job to executors, liveness, keep-alive, draining
-host_clock.py  serves each executor its slot's host clock over a clock connection (ADR-0006)
+host_clock.py  serves each executor its slot's host clock over a clock connection, from a process per slot (ADR-0006)
 redis_io.py    ALL Redis: consume / ack / touch / beat / publish (at-least-once, 3-delivery limit)
 
 Executor, one per slot in a runsc container (Dockerfile; no secrets, no network):
@@ -62,7 +62,8 @@ cgroups.py     per-jail cgroups on runsc's v1 cgroupfs
 languages/     declarative handlers (write_files / compile_commands / run_command)
 sandbox/       run.cfg + compile.cfg (jail profiles), run.kafel + compile.kafel (seccomp), the jails' passwd + group
 tools/         profile_syscalls.py: strace the toolchains to re-check the seccomp policies;
-               measure_rlimit_as.py: bisect the run phase's address-space limit per language
+               measure_rlimit_as.py: bisect the run phase's address-space limit per language;
+               measure_clock_parse.py: the host clock's slowest reading while the consumer parses
 ```
 
 Separation of concerns is the structural change from worker1: transport,
@@ -70,9 +71,12 @@ judging, and sandboxing no longer bleed into each other.
 
 **The host clock** (ADR-0006) is the host kernel's count of the CPU time a
 slot's sandboxed processes use. The executor can't read it from inside gVisor,
-so the consumer serves it. For each slot, a consumer thread opens a **clock
-connection** to the executor's socket (`{"method": "clock"}`) and keeps it
-open, reopening it after a drop. The executor sends an empty line whenever it
+so the consumer serves it. For each slot, a **clock process** that the
+consumer starts opens a **clock connection** to the executor's socket
+(`{"method": "clock"}`) and keeps it open, reopening it after a drop. It is a
+process, not a thread: a thread waits for the GIL, and `json.loads` keeps the GIL
+for seconds on the largest response (ticket 31), past the 1 s the executor waits
+for a reading. The consumer starts a clock process again if it dies. The executor sends an empty line whenever it
 wants a reading, and the consumer answers `{"cpu_ns": <count>}`. The count is
 `usage_usec` in the `cpu.stat` of the slot container's host cgroup, less the
 on-CPU time (`/proc/<pid>/task/*/schedstat`) of gVisor's own processes in it:
@@ -135,7 +139,7 @@ empty lines with a number it reads on the host. Anything else closes the
 connection, and the consumer never runs or parses what the executor sends. A
 reading tells the executor nothing it didn't have already: its own CPU time. A
 compromised executor could ask for readings as fast as it likes. Each one
-costs the consumer's thread a few reads in `/proc` and `/sys`, and a
+costs its slot's clock process a few reads in `/proc` and `/sys`, and a
 compromised executor already decides its own verdicts. The consumer refuses
 to serve a slot whose cgroup it can't read.
 
@@ -199,8 +203,10 @@ core, `JAIL_UID=61002`, socket directory `slot2`) is allowed only when both hold
 - `tests/test_slots.py` passes on that machine, with `SLOT_CPUS` set to the two
   slots' CPUs: running both slots at once takes at most 1.05× the wall time of
   one alone.
-- The consumer serves the host clock from its own process (ticket 31). With two
-  slots, one slot's large result can otherwise delay the other's clock.
+- `tools/measure_clock_parse.py` on that machine shows the host clock's slowest
+  reading under 100 ms while the consumer parses the largest response (ticket 31,
+  the VM runbook's section 7). With two slots, one slot's large result is parsed
+  while the other slot's job reads its clock.
 
 The executor's settings are its container's environment variables (`config.py`),
 set with `docker run -e`. Among them, the overshoot: `OVERSHOOT_PERCENT` (default
@@ -243,7 +249,7 @@ cp .env.example .env.dev    # Redis + EXECUTOR_SOCKETS
 ## Tests
 
 ```bash
-# fast, no Redis, no containers
+# fast, no Redis, no containers (test_host_clock parses a 256 MiB response: about 1.5 GB of memory)
 .venv/bin/python -m unittest tests.test_contract tests.test_read_loop tests.test_host_clock tests.test_overshoot tests.test_compile_budget
 
 # Seam B: the consumer against real Redis (.env.dev) and stub executors
