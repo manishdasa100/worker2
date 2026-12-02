@@ -244,7 +244,7 @@ cp .env.example .env.dev    # Redis + EXECUTOR_SOCKETS
 
 ```bash
 # fast, no Redis, no containers
-.venv/bin/python -m unittest tests.test_contract tests.test_read_loop tests.test_host_clock tests.test_overshoot
+.venv/bin/python -m unittest tests.test_contract tests.test_read_loop tests.test_host_clock tests.test_overshoot tests.test_compile_budget
 
 # Seam B: the consumer against real Redis (.env.dev) and stub executors
 .venv/bin/python -m unittest tests.test_consumer
