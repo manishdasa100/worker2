@@ -57,8 +57,9 @@ PROGRAMS = {
 
 
 def on_host() -> None:
-    subprocess.run(["docker", "build", "-q", "--network=host", "-t", IMAGE, ROOT],
-                   check=True, stdout=subprocess.DEVNULL)
+    if "EXECUTOR_IMAGE" not in os.environ:     # a pulled image runs as it is (README "Deploying")
+        subprocess.run(["docker", "build", "-q", "--network=host", "-t", IMAGE, ROOT],
+                       check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["docker", "run", "--rm", f"--runtime={RUNTIME}", "--network=none", "--cap-add=SYS_ADMIN",
                     "--cpuset-cpus=1", "-v", f"{HERE}:/tools:ro", IMAGE,
                     "python3", "-u", "/tools/measure_rlimit_as.py", "--in-container"], check=True)

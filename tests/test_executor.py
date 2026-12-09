@@ -368,6 +368,14 @@ class TestStack(Verdicts):
 
 
 class TestCpp(Verdicts):
+    def test_the_largest_jail_fits_under_the_containers_memory_ceiling(self):
+        # CALIBRATE's 1024 MB is the most memory any jail gets. The harness runs the executor
+        # container under production's --memory ceiling (deploy/run-executor.sh), which must
+        # leave it room: past the ceiling Docker kills the whole executor container, and the
+        # job never answers.
+        hog = "#include <cstring>\nint f() { for (;;) memset(new char[1 << 24], 1, 1 << 24); }\n"
+        self.verdict(executor.run_job(**job("cpp", hog, CPP_DRIVER, task="CALIBRATE", time_limit=5000)), "MLE")
+
     def test_driver_including_the_solution_links_without_duplicate_symbols(self):
         # Compiling solution.cpp on its own as well would define f and counter twice.
         solution = "int counter = 41;\nint f() { return counter + 1; }\n"

@@ -1,7 +1,12 @@
 # Executor image: one per slot, run under runsc with --network=none (ADR-0001).
 # Holds nsjail, the toolchains and the executor; no secrets.
 #
-#   docker build -t codinglemons-executor .
+#   docker build -t codinglemons-executor .      # local: the Seam A harness does this
+#   deploy/push-image.sh                          # production: built off the VM, pushed to OCIR
+#
+# Pinned: nsjail by commit; Go, Node and Rust by exact version and sha256; Python 3.12,
+# GCC 13 and Java 21 by major version, through Ubuntu 24.04's package names. The image
+# pushed under its commit's tag is what pins the rest for a deploy.
 
 FROM ubuntu:24.04 AS nsjail
 # nsjail tag 3.6

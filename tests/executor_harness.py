@@ -20,13 +20,17 @@ cpu is the CPU it is pinned to, slot 1's by default. SLOT_CPUS lists the slots'
 CPUs, slot 1's first (default 1,2). On the VM, set it to the hardware threads
 the slots run on (runbook section 5).
 
-Builds the image from this checkout first (cached, so quick when unchanged).
+Builds the image from this checkout first (cached, so quick when unchanged), unless
+EXECUTOR_IMAGE names one to run as it is: on the VM, the image pulled from OCIR, since
+the VM never builds one (README "Deploying"). Each executor container runs under
+production's memory ceiling.
 EXECUTOR_RUNTIME picks the Docker runtime: it must be runsc with
 --host-uds=create, or the socket never appears on the host (ticket 04).
 """
 import contextlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -41,6 +45,9 @@ import host_clock  # noqa: E402  the consumer's code
 
 IMAGE = os.environ.get("EXECUTOR_IMAGE", "codinglemons-executor")
 RUNTIME = os.environ.get("EXECUTOR_RUNTIME", "runsc-executor")
+# Production's memory ceiling, read from the script that deploys it: every job here must fit under it.
+with open(os.path.join(ROOT, "deploy", "run-executor.sh")) as script:
+    MEMORY = re.search(r"--memory=(\S+)", script.read()).group(1)
 SLOT_CPUS = [int(cpu) for cpu in os.environ.get("SLOT_CPUS", "1,2").split(",")]
 STARTUP_TIMEOUT_S = 60
 SELF_TEST_TIMEOUT_S = 600
@@ -65,13 +72,14 @@ class ExecutorContainer:
 
     def __enter__(self):
         # Host network for the build only, so apt works on hosts whose bridge can't resolve.
-        subprocess.run(["docker", "build", "-q", "--network=host", "-t", IMAGE, ROOT],
-                       check=True, stdout=subprocess.DEVNULL)
+        if "EXECUTOR_IMAGE" not in os.environ:     # a pulled image runs as it is (README "Deploying")
+            subprocess.run(["docker", "build", "-q", "--network=host", "-t", IMAGE, ROOT],
+                           check=True, stdout=subprocess.DEVNULL)
         self.container = subprocess.run(
             # SYS_ADMIN (gVisor's, not the host's) lets the executor mount each job's workspace.
             ["docker", "run", "-d", "--restart=unless-stopped" if self.restart else "--rm",
              f"--runtime={RUNTIME}", "--network=none", "--cap-add=SYS_ADMIN",
-             f"--cpuset-cpus={self.cpu}",
+             f"--cpuset-cpus={self.cpu}", f"--memory={MEMORY}", f"--memory-swap={MEMORY}",
              # Passed on when set here: a dev box too noisy for the 5% default sets it (README).
              "-e", "TIMING_SPREAD_PERCENT",
              "-v", f"{self.dir}:/run/executor", *self.docker_args, IMAGE],

@@ -53,6 +53,8 @@ consumer.py    async loop: readiness, free-slot reads, run_job to executors, liv
 host_clock.py  serves each executor its slot's host clock over a clock connection, from a process per slot (ADR-0006)
 redis_io.py    ALL Redis: consume / ack / touch / beat / publish / backlog (at-least-once, 3-delivery limit)
 monitoring/    config.alloy: Grafana Alloy on the VM, metrics and logs to Grafana Cloud; alerts.yml: its alert rules
+deploy/        codinglemons-consumer.service: the consumer's systemd unit; tmpfiles.conf: the socket directories;
+               push-image.sh: build the image off the VM and push it to OCIR; run-executor.sh: a slot's executor container
 
 Executor, one per slot in a runsc container (Dockerfile; no secrets, no network):
 executor.py    answers run_job and ready on its unix socket, one job at a time; reads the host clock
@@ -121,6 +123,14 @@ jail runs as one unprivileged user mapped to the slot's own host uid
 Each slot's executor is pinned to a physical core of its own; the consumer, the
 OS, Redis and Docker share another.
 
+The executor container has no network interface but loopback and no
+credentials: nothing in its environment, and the image holds only the
+executor's code (`.dockerignore`). The consumer, the only holder of the Redis
+credentials, runs as a user of its own with no Docker access. A memory ceiling
+on the executor container keeps a runaway executor from taking the VM's Redis
+down with it. That holds for one slot: two slots' ceilings add up to the whole
+4 GB VM, which the memory review before a second slot has to weigh (ticket 19).
+
 | Boundary | Enforced by |
 |---|---|
 | No host filesystem | tmpfs `/`, the language's toolchain paths read-only (none for a static binary) + the code dir; no `/proc` or `/sys`; fake `/etc/passwd` and `/etc/group`; `/dev` holds null, zero and urandom |
@@ -185,14 +195,42 @@ lets the executor create its socket in the mounted directory:
 ```bash
 sudo runsc install --runtime=runsc-executor -- --platform=systrap --host-uds=create
 sudo systemctl reload docker
+```
 
+`deploy/run-executor.sh <slot> <image>` starts slot N's executor container,
+`executor-slotN`, or replaces it. It runs it with:
+
+- `--runtime=runsc-executor` and `--network=none`: gVisor, and no network
+  interface but loopback (ADR-0001).
+- `--cap-add=SYS_ADMIN`: gVisor's capability, not the host's. It lets the
+  executor mount each job's workspace; without it the executor refuses to start.
+- `--cpuset-cpus=$SLOT_CPU`, the slot's CPU, and `-e JAIL_UID=6100N`, the
+  slot's own host uid for its jails.
+- `-v /run/codinglemons/slotN:/run/executor`: its socket directory, 0750 and
+  the consumer's (`deploy/tmpfiles.conf`). The socket is
+  `/run/codinglemons/slotN/executor.sock`.
+- `--restart=unless-stopped`: an executor that crashes, or that its progress
+  timer stops, comes back by itself, and so does every executor after a reboot.
+- `--memory=2g`, and no swap: a backstop for the VM's Redis. Past it Docker
+  kills the whole executor container, not one jail, so it sits above the most
+  a legitimate job takes: 1154 MiB for a CALIBRATE jail at its 1024 MB limit
+  (dev box). Seam A runs every executor container under it, and `TestCpp`
+  checks that such a jail fits.
+- `--log-driver=local`: rotated, at most 100 MB, read with `docker logs`. The
+  executor's logs stay on the VM; the consumer's go to Loki.
+- `--env-file /etc/codinglemons/executor-slotN.env`: the slot's settings,
+  which every deploy reads and none changes. `SLOT_CPU`, and the executor
+  settings below, `SPEED_BASELINE_MS` among them. The script refuses to start
+  an executor without `SPEED_BASELINE_MS` unless `NO_SPEED_BASELINE=1`, which is
+  only for measuring the baseline in the first place.
+
+On a dev box, with your own user standing in for the consumer:
+
+```bash
 docker build -t codinglemons-executor .
-# One slot: jail uid 61001, socket directory slot1, CPU 1 on the dev box
-# (on the VM, the hardware thread the runbook's section 5 picks)
-docker run -d --name executor-slot1 --restart=unless-stopped --runtime=runsc-executor \
-  --network=none --cap-add=SYS_ADMIN --cpuset-cpus=1 -e JAIL_UID=61001 \
-  -v /run/codinglemons/slot1:/run/executor codinglemons-executor
-# -> socket at /run/codinglemons/slot1/executor.sock
+sudo install -d -m 0750 -o "$USER" /run/codinglemons/slot1
+sudo install -d /etc/codinglemons && echo SLOT_CPU=1 | sudo tee /etc/codinglemons/executor-slot1.env
+NO_SPEED_BASELINE=1 deploy/run-executor.sh 1 codinglemons-executor
 ```
 
 A worker runs one slot by default, on a whole physical core with nothing else
@@ -209,8 +247,11 @@ core, `JAIL_UID=61002`, socket directory `slot2`) is allowed only when both hold
   the VM runbook's section 7). With two slots, one slot's large result is parsed
   while the other slot's job reads its clock.
 
+The second slot is then `deploy/run-executor.sh 2 <image>`, with its own
+`executor-slot2.env`, and its socket added to `EXECUTOR_SOCKETS`.
+
 The executor's settings are its container's environment variables (`config.py`),
-set with `docker run -e`. Among them, the overshoot: `OVERSHOOT_PERCENT` (default
+set in its slot's settings file. Among them, the overshoot: `OVERSHOOT_PERCENT` (default
 10) and `OVERSHOOT_MIN_MS` (default 50) let a `RUN_CODE` or `SUBMIT_CODE` run go
 that far past its time limit, the larger of the two. A test case that ends in
 between runs again, at most twice. CALIBRATE has none.
@@ -247,6 +288,8 @@ cp .env.example .env.dev    # Redis + EXECUTOR_SOCKETS
 .venv/bin/python main.py --env dev
 ```
 
+On the VM it runs under its systemd unit instead (Deploying, below).
+
 The consumer logs JSON lines on stdout (`time`, `level`, `logger`, `message`,
 `job_id` on a job's line, `exception` with a traceback) and serves Prometheus
 metrics on `127.0.0.1:METRICS_PORT` (default 9464), all prefixed
@@ -268,7 +311,81 @@ own metrics into Grafana Cloud, and ships the consumer's journal to Loki.
 `monitoring/alerts.yml` alerts when a slot has not been ready for 20 minutes or
 its series is gone (the VM runbook, section 8).
 
+## Deploying
+
+The executor image is built off the VM, so that building the toolchains never
+competes with Redis for the VM's memory. It is pushed to Oracle's container
+registry (OCIR) under its commit's tag, and the VM pulls it and runs the
+consumer from a checkout of the same commit.
+
+**Build and push**, on any machine with Docker, from the commit to deploy. Once
+before: a private OCIR repository, and `docker login <region>.ocir.io` as
+`<namespace>/<user name>` with an auth token.
+
+```bash
+EXECUTOR_REPO=<region>.ocir.io/<namespace>/codinglemons-executor deploy/push-image.sh
+```
+
+It builds `git archive HEAD` (a clean checkout of the commit, never the working
+tree) for `linux/amd64`, and tags it with the commit. It refuses a tag that is
+already in the registry, so the image a commit names never changes. A machine
+whose Docker bridge can't resolve names adds `--network=host`.
+
+**The VM, once.** The VM runbook (`.scratch/gvisor-executor/issues/vm-runbook.md`,
+sections 5 and 6) has every step and its checks:
+
+- A system user `codinglemons` that owns nothing, can't log in and isn't in the
+  `docker` group. The consumer runs as it.
+- The checkout at `/opt/codinglemons/worker2`, with its venv, owned by the user
+  who deploys. Its `.env.prod`, group `codinglemons` and mode 0640, is the one
+  place the Redis credentials live.
+- `deploy/tmpfiles.conf` as `/etc/tmpfiles.d/codinglemons.conf`, and
+  `/etc/codinglemons/executor-slotN.env` for each slot.
+- `deploy/codinglemons-consumer.service` in `/etc/systemd/system`, enabled. It
+  restarts the consumer whenever it exits, and gives a stop 20 minutes to drain.
+  A job still running then is killed and delivered again.
+
+**Each deploy**, from the checkout, with `EXECUTOR_REPO` set as for the push:
+
+```bash
+sudo systemctl stop codinglemons-consumer      # stops reading and drains the jobs in flight
+git fetch && git checkout <commit>
+.venv/bin/pip install -r requirements.txt
+deploy/run-executor.sh 1 "$EXECUTOR_REPO:$(git rev-parse HEAD)"     # and 2, with a second slot
+sudo systemctl start codinglemons-consumer
+```
+
+If the unit or `tmpfiles.conf` changed, copy them in again first, then run
+`sudo systemctl daemon-reload`. Each executor is ready 1–2 minutes later, after
+its self-test, and the heartbeat resumes with the first. `run-executor.sh`
+removes the repository's other images once no container runs them: each takes
+about 2.2 GB of the VM's disk. A rollback pulls its image again.
+
+**A reboot** needs no one. systemd-tmpfiles makes the socket directories again,
+Docker's restart policy starts the executor containers, and systemd starts the
+consumer, which retries until Redis answers. Once the consumer serves their host
+clock, the executors self-test, and the heartbeat resumes with the first ready
+one. At shutdown the consumer stops before Docker and Redis, so it drains first.
+
 ## Tests
+
+The tests drive the worker only through two seams, and check only what an
+outside party sees:
+
+- **Seam A, the executor's socket**: a real executor container under `runsc`,
+  sent `run_job` and `ready` (`tests/executor_harness.py`). Verdicts in every
+  language, containment, checker modes, the answer file, CALIBRATE, the
+  self-test, timing fairness across two slots and a hung executor. It builds the
+  image from the checkout, unless `EXECUTOR_IMAGE` names one to run as it is. On
+  the VM it names the image pulled from OCIR, so the VM never builds one.
+- **Seam B, the Redis contract**: the consumer against real Redis, playing the
+  backend on suffixed keys, with stub executors that answer as each test says
+  (`tests/stub_executor.py`). Reads only for free slots, the delivery limit, the
+  heartbeat, at-least-once delivery, the result envelope, metrics, logs and drain.
+
+A few tests reach past the seams where no seam can show what they check (the
+spec's "Testing Decisions"): the scripted-sandbox tests and `tests/test_host_clock.py`
+below, and the parts of Seam A that stop nsjail or pause a container.
 
 ```bash
 # fast, no Redis, no containers (test_host_clock parses a 256 MiB response: about 1.5 GB of memory)

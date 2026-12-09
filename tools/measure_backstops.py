@@ -78,8 +78,9 @@ def on_host(script=__file__, files=None) -> None:
     """
     sys.path.insert(0, ROOT)
     import host_clock
-    subprocess.run(["docker", "build", "-q", "--network=host", "-t", IMAGE, ROOT],
-                   check=True, stdout=subprocess.DEVNULL)
+    if "EXECUTOR_IMAGE" not in os.environ:     # a pulled image runs as it is (README "Deploying")
+        subprocess.run(["docker", "build", "-q", "--network=host", "-t", IMAGE, ROOT],
+                       check=True, stdout=subprocess.DEVNULL)
     run_dir = tempfile.mkdtemp(prefix="measure-")     # short: AF_UNIX paths max out at 108 bytes
     os.chmod(run_dir, 0o777)                          # the container's root binds the socket here
     for name, text in (files or {}).items():

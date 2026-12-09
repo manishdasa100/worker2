@@ -211,8 +211,9 @@ def profile():
 def main():
     """On the host: build the profile image and run profile() inside it."""
     dockerfile = f"FROM {IMAGE}\nRUN apt-get update && apt-get install -y --no-install-recommends strace\n"
-    subprocess.run(["docker", "build", "-q", "--network=host", "-t", IMAGE, ROOT],
-                   check=True, stdout=subprocess.DEVNULL)
+    if "EXECUTOR_IMAGE" not in os.environ:     # a pulled image runs as it is (README "Deploying")
+        subprocess.run(["docker", "build", "-q", "--network=host", "-t", IMAGE, ROOT],
+                       check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["docker", "build", "-q", "--network=host", "-t", PROFILE_IMAGE, "-"],
                    input=dockerfile, text=True, check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["docker", "run", "--rm", f"--runtime={RUNTIME}", "--network=none",

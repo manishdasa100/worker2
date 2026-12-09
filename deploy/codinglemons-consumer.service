@@ -1,0 +1,28 @@
+# The consumer (README "Deploying"), installed as /etc/systemd/system/codinglemons-consumer.service.
+# Alloy ships its journal to Loki by this unit's name (monitoring/config.alloy): keep the
+# name, and leave stdout and stderr on the journal.
+[Unit]
+Description=CodingLemons worker: the consumer
+# Started after, so stopped before, Docker and Redis: at shutdown it drains its jobs while
+# the executors can still finish them and Redis can still take their results.
+After=docker.service redis-server.service
+# Retry for ever, e.g. while Redis is still starting at boot.
+StartLimitIntervalSec=0
+
+[Service]
+# Owns nothing, can't log in and isn't in the docker group: the consumer has no Docker access.
+User=codinglemons
+WorkingDirectory=/opt/codinglemons/worker2
+ExecStart=/opt/codinglemons/worker2/.venv/bin/python main.py --env prod
+Restart=always
+RestartSec=5
+# SIGTERM stops reading and drains the jobs in flight. A job still running after this is
+# killed with the consumer and delivered again, which costs it one of its three deliveries.
+# ponytail: 20 min covers a RUN_CODE or SUBMIT_CODE job at the worker's caps, 50 test cases
+# of Python at 5 s (16.5 s each with the overshoot, 14 min) plus its compile, but not one
+# whose test cases run again, nor a long CALIBRATE. Raise it if deploys cost those jobs
+# deliveries; a reboot then waits as long for the drain.
+TimeoutStopSec=20min
+
+[Install]
+WantedBy=multi-user.target
