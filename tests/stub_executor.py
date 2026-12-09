@@ -7,6 +7,7 @@ the test says, with no jails, so consumer behaviour is tested fast and determini
         stub.reply = crash          # dies mid-job: the connection closes unanswered
         stub.reply = wedge          # wedges mid-job: answers nothing, ready included, until `answering`
         stub.ready = False          # what `ready` reports
+        stub.checks = [{"name": "timing_spread", "ok": False}]   # and its checks
         ...
         stub.jobs     # every job received, in order
         stub.abandoned  # ids of the jobs whose connection the consumer closed while wedged
@@ -24,8 +25,8 @@ import struct
 
 
 def accepted(job: dict) -> dict:
-    """The default reply: an Accepted report for the job."""
-    return {"status": "COMPLETED", "report": {
+    """The default reply: an Accepted report for the job, compiled in 250 ms."""
+    return {"status": "COMPLETED", "compile_ms": 250, "report": {
         "execution_id": job["job_id"], "language": job["language"], "task": job["task"],
         "status_code": "ACC", "status_msg": "Accepted",
         "total_testcases": len(job["test_cases"]), "total_correct": len(job["test_cases"])}}
@@ -58,6 +59,7 @@ class StubExecutor:
         self.jobs = []
         self.reply = accepted
         self.ready = ready
+        self.checks: list = []
         self.answering = True   # False once wedged
         self.abandoned = []
         self.clocks = []        # every clock connection the consumer opened: (reader, writer)
@@ -100,7 +102,7 @@ class StubExecutor:
                 if not self.answering:
                     await reader.read()     # until the consumer gives up
                     return
-                response = {"ready": self.ready, "ran_at": "2026-01-01T00:00:00+00:00", "checks": []}
+                response = {"ready": self.ready, "ran_at": "2026-01-01T00:00:00+00:00", "checks": self.checks}
             else:
                 assert message["method"] == "run_job", message
                 self.jobs.append(message["job"])

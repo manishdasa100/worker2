@@ -15,10 +15,13 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import redis as redis_client
+from prometheus_client.parser import text_string_to_metric_families
+
 import consumer
 from config import load_config
 from consumer import Consumer
@@ -53,6 +56,7 @@ def seam_b_config(slots=1):
     config.redis.autoclaim_min_idle_ms = 60000
     config.redis.heartbeat_interval = 0             # ask executors and beat every loop cycle
     config.redis.heartbeat_ttl = 2
+    config.metrics_port = 0                         # any free port
     sockets_dir = tempfile.mkdtemp(prefix="seam-b-")    # short: AF_UNIX paths max out at 108 bytes
     config.executor_sockets = [os.path.join(sockets_dir, f"slot{i}.sock") for i in range(slots)]
     return config, sockets_dir
@@ -114,6 +118,18 @@ class ConsumerCase(unittest.IsolatedAsyncioTestCase):
     def beating(self) -> bool:
         return bool(self.r.exists(self.config.redis.heartbeat_key))
 
+    def metrics(self) -> dict:
+        """What the consumer's metrics endpoint shows now: {(sample name, frozenset of its labels): value}."""
+        url = f"http://127.0.0.1:{self.consumer.metrics_port}/metrics"
+        with urllib.request.urlopen(url, timeout=5) as response:
+            text = response.read().decode()
+        return {(sample.name, frozenset(sample.labels.items())): sample.value
+                for family in text_string_to_metric_families(text) for sample in family.samples}
+
+    def value(self, name, **labels):
+        """One sample's value on the endpoint now; None if it isn't there."""
+        return self.metrics().get((name, frozenset(labels.items())))
+
 
 async def until(condition, timeout=10.0):
     deadline = time.monotonic() + timeout
@@ -148,6 +164,72 @@ class TestHostClock(ConsumerCase):
         os.kill(pid, signal.SIGKILL)
         await until(lambda: len(stub.clocks) == 2)
         self.assertIsInstance(await stub.read_clock(), int)
+
+
+PREFIX = "codinglemons_worker_"
+
+
+class TestMetrics(ConsumerCase):
+    async def test_the_endpoint_exposes_every_series_with_its_labels_after_a_few_jobs(self):
+        stub, slot = self.stubs[0], self.config.executor_sockets[0]
+        stub.checks = [{"name": "seccomp_kills_ptrace", "ok": True, "detail": ""},
+                       {"name": "speed_baseline", "ok": True, "not_applicable": True, "detail": ""}]
+        python = dict(language="python", task="SUBMIT_CODE")
+        before = self.metrics()
+
+        def added(name, **labels):
+            key = (name, frozenset(labels.items()))
+            return self.metrics().get(key, 0) - before.get(key, 0)
+
+        release = asyncio.Event()
+
+        async def held(job):
+            await release.wait()
+            return accepted(job)
+        stub.reply = held
+        self.submit(job_body("job-metrics-held"))
+        await until(lambda: stub.jobs)
+        self.submit(job_body("job-metrics-queued"))
+        await until(lambda: self.value(PREFIX + "stream_length") == 2)      # one in flight, one waiting
+        self.assertEqual(self.value(PREFIX + "stream_pending"), 1)
+        self.assertEqual(self.value(PREFIX + "slots_busy"), 1)
+        self.assertEqual(self.value(PREFIX + "slots"), 1)
+
+        release.set()
+        for job_id in ("job-metrics-held", "job-metrics-queued"):
+            await self.result(job_id)
+        stub.reply = lambda job: {"status": "FAILED", "error": "Language 'cobol' is not supported"}
+        self.submit(job_body("job-metrics-failed"))
+        await self.result("job-metrics-failed")
+
+        await until(lambda: self.value(PREFIX + "slots_busy") == 0 and self.value(PREFIX + "stream_length") == 0)
+        self.assertEqual(self.value(PREFIX + "stream_pending"), 0)
+        self.assertEqual(added(PREFIX + "jobs_total", **python, status="COMPLETED", verdict="ACC"), 2)
+        self.assertEqual(added(PREFIX + "jobs_total", **python, status="FAILED", verdict=""), 1)
+        self.assertEqual(added(PREFIX + "job_duration_seconds_count", **python), 3)
+        self.assertEqual(added(PREFIX + "compile_duration_seconds_count", language="python"), 2)
+        self.assertAlmostEqual(added(PREFIX + "compile_duration_seconds_sum", language="python"), 0.5)
+        self.assertEqual(self.value(PREFIX + "slot_ready", slot=slot), 1)
+        self.assertEqual(self.value(PREFIX + "self_test_check_status", slot=slot, check="seccomp_kills_ptrace"), 1)
+        self.assertEqual(self.value(PREFIX + "self_test_check_status", slot=slot, check="speed_baseline"), -1)
+        self.assertIsNotNone(self.value(PREFIX + "redis_errors_total"))
+
+    async def test_a_failing_check_shows_as_failed_and_its_slot_as_not_ready(self):
+        stub, slot = self.stubs[0], self.config.executor_sockets[0]
+        stub.checks = [{"name": "timing_spread", "ok": True, "detail": ""}]
+        await until(lambda: self.value(PREFIX + "self_test_check_status", slot=slot, check="timing_spread") == 1
+                    and self.value(PREFIX + "slot_ready", slot=slot) == 1)
+
+        stub.checks = [{"name": "timing_spread", "ok": False, "detail": "the median is 20% above the fastest"}]
+        stub.ready = False
+        await until(lambda: self.value(PREFIX + "self_test_check_status", slot=slot, check="timing_spread") == 0
+                    and self.value(PREFIX + "slot_ready", slot=slot) == 0)
+
+    async def test_redis_errors_are_counted(self):
+        before = self.value(PREFIX + "redis_errors_total")
+        self.r.set(self.config.redis.result_stream_key, "not a stream")   # XADD fails: WRONGTYPE
+        self.submit(job_body("job-unpublishable"))
+        await until(lambda: self.value(PREFIX + "redis_errors_total") >= before + 3)    # each of the 3 attempts
 
 
 class TestPublishing(ConsumerCase):
@@ -335,14 +417,23 @@ class TestExecutorUnreachable(ConsumerCase):
         self.assertEqual(self.pending(), 0)
         self.assertFalse(self.beating())
 
+    async def test_its_slot_shows_as_not_ready_with_no_checks(self):
+        slot = self.config.executor_sockets[0]
+        await until(lambda: self.value(PREFIX + "slot_ready", slot=slot) == 0)
+        self.assertEqual([labels for name, labels in self.metrics()
+                          if name == PREFIX + "self_test_check_status" and ("slot", slot) in labels], [])
+
 
 class TestDeliveryLimit(ConsumerCase):
     autoclaim_min_idle_ms = 300         # redeliver a crashed job quickly
 
     async def test_a_job_that_crashes_its_executor_every_time_fails_on_its_third_delivery(self):
+        failed = dict(language="python", task="SUBMIT_CODE", status="FAILED", verdict="")
+        before = self.value(PREFIX + "jobs_total", **failed) or 0
         self.stubs[0].reply = crash
         self.submit(job_body("job-crashes"))
         result = await self.result("job-crashes")
+        await until(lambda: self.value(PREFIX + "jobs_total", **failed) == before + 1)     # its own labels
 
         self.assertEqual(result, {"job_id": "job-crashes", "status": "FAILED", "worker_type": "GVISOR_WORKER",
                                   "error": "retries exhausted"})
@@ -462,6 +553,48 @@ class TestTransportLimits(unittest.TestCase):
 
     def submit_raw(self, job_id):
         return self.r.xadd(self.config.redis.stream_key, {"body": job_body(job_id)})
+
+
+class TestLogs(unittest.IsolatedAsyncioTestCase):
+    async def test_every_line_the_consumer_logs_is_json_with_the_job_id_where_there_is_one(self):
+        config, sockets_dir = seam_b_config()
+        self.addCleanup(shutil.rmtree, sockets_dir, True)
+        r = redis_for(config)
+        self.addCleanup(r.close)
+        self.addCleanup(r.delete, config.redis.stream_key, config.redis.result_stream_key, config.redis.heartbeat_key)
+        stub = await StubExecutor(config.executor_sockets[0]).__aenter__()
+        self.addAsyncCleanup(stub.__aexit__)
+        env = {**os.environ, "REDIS_STREAM_KEY": config.redis.stream_key, "REDIS_CONSUMER_GROUP": "workers-test",
+               "REDIS_RESULT_STREAM_KEY": config.redis.result_stream_key,
+               "REDIS_HEARTBEAT_KEY": config.redis.heartbeat_key, "REDIS_BLOCK_MS": "100",
+               "REDIS_HEARTBEAT_INTERVAL": "1", "REDIS_HEARTBEAT_TTL": "3",
+               "EXECUTOR_SOCKETS": config.executor_sockets[0], "METRICS_PORT": "0", "LOG_LEVEL": "INFO"}
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "main.py", "--env", "dev", cwd=ROOT, env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+
+        async def kill():
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        self.addAsyncCleanup(kill)
+
+        await until(lambda: r.exists(config.redis.stream_key), timeout=20)     # group created
+        r.xadd(config.redis.stream_key, {"body": job_body("job-logged")})
+        await until(lambda: r.exists(config.redis.result_stream_key), timeout=20)
+        await until(lambda: stub.clocks)        # a clock process logs through the consumer too
+        await asyncio.sleep(1)                  # its line crosses a pipe to the consumer first
+        process.send_signal(signal.SIGTERM)
+        out, err = await asyncio.wait_for(process.communicate(), 20)
+
+        self.assertEqual(err.decode(), "")
+        lines = [json.loads(line) for line in out.decode().splitlines()]
+        for line in lines:
+            self.assertLessEqual({"time", "level", "logger", "message"}, line.keys(), line)
+        self.assertIn("Serving the host clock to " + config.executor_sockets[0],
+                      [line["message"].split(" from ")[0] for line in lines])
+        logged = [line for line in lines if line.get("job_id") == "job-logged"]
+        self.assertIn("[job-logged] Pushing COMPLETED (status_code=ACC)", [line["message"] for line in logged])
 
 
 class TestConsumerProcess(unittest.TestCase):

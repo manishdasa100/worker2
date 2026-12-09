@@ -6,7 +6,8 @@ Protocol: one newline-terminated JSON request and one JSON response line per
 connection, except the clock connection.
 
     {"method": "run_job", "job": {<ExecutionRequest fields>}}
-      -> {"status": "COMPLETED", "report": {<ExecutionReport fields>}}
+      -> {"status": "COMPLETED", "report": {<ExecutionReport fields>},
+          "compile_ms": <the compile phase's wall time>}     for the consumer's metrics
       -> {"status": "FAILED", "error": "<why>"}     worker failure: bad message,
                                                        unsupported language, jail fault
       -> {"status": "NOT_READY", "error": "<why>"}  refused, nothing ran: the latest
@@ -208,7 +209,9 @@ class Executor:
                 return failed(f"lost the host clock mid-run: {e}")
         if report.status_code in WORKER_FAILURE_CODES:
             return failed(report.internal_error or report.status_msg)
-        return {"status": "COMPLETED", "report": dataclasses.asdict(report)}
+        fields = dataclasses.asdict(report)
+        compile_ms = fields.pop("compile_ms")     # the backend's report stays as it was
+        return {"status": "COMPLETED", "report": fields, "compile_ms": compile_ms}
 
     @contextlib.asynccontextmanager
     async def _holding_lock(self):

@@ -28,6 +28,11 @@ failure, or an executor that dies, can't be reached, answers nonsense, stops
 answering or refuses the job as not ready, leaves the job unacked, and XAUTOCLAIM
 redelivers it. Its third delivery is published FAILED, "retries exhausted"
 (RedisTransport).
+
+Metrics (ticket 17): Prometheus series on 127.0.0.1:METRICS_PORT, which Alloy
+scrapes and sends to Grafana Cloud (monitoring/config.alloy). Slot readiness, the
+self-test checks and the stream's backlog are refreshed at each slot check.
+monitoring/alerts.yml alerts on a slot that stays not ready, or whose series is gone.
 """
 import asyncio
 import dataclasses
@@ -36,6 +41,8 @@ import logging
 import signal
 import time
 from typing import Optional
+
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
 
 import host_clock
 from config import WorkerConfig
@@ -53,6 +60,26 @@ MAX_RESPONSE_BYTES = 256 * 1024 * 1024
 # The slowest answer measured in the Seam A suites was 2.4 s, under a clock answering
 # 0.8 s late (ticket 28). It delays the beat, so it stays well inside the heartbeat TTL.
 READY_TIMEOUT_S = 5
+
+# Redis errors are counted in redis_io.
+JOBS = Counter("codinglemons_worker_jobs", "Results published, by status (COMPLETED or FAILED, a worker failure) "
+               "and the verdict, the report's status_code (none for FAILED)", ["language", "task", "status", "verdict"])
+JOB_SECONDS = Histogram("codinglemons_worker_job_duration_seconds",
+                        "From handing a job to its executor to the executor's answer", ["language", "task"],
+                        buckets=(0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600))
+COMPILE_SECONDS = Histogram("codinglemons_worker_compile_duration_seconds",
+                            "A job's compile phase, wall time, as its executor reports it", ["language"],
+                            buckets=(0.1, 0.25, 0.5, 1, 2, 4, 8, 15, 30, 60))
+SLOTS = Gauge("codinglemons_worker_slots", "Slots: one per executor socket")
+SLOTS_BUSY = Gauge("codinglemons_worker_slots_busy", "Slots holding a job")
+SLOT_READY = Gauge("codinglemons_worker_slot_ready",
+                   "1 while the slot gets work: its executor answered ready at the last check and hasn't failed since",
+                   ["slot"])
+SELF_TEST_CHECK = Gauge("codinglemons_worker_self_test_check_status",
+                        "Each check of the slot's latest self-test: 1 passed, 0 failed, -1 not applicable. "
+                        "None while its executor doesn't answer", ["slot", "check"])
+STREAM_LENGTH = Gauge("codinglemons_worker_stream_length", "Entries in the submission stream not yet acked")
+STREAM_PENDING = Gauge("codinglemons_worker_stream_pending", "Entries delivered to the group's consumers, not yet acked")
 
 
 async def ask_executor(socket_path: str, message: dict) -> dict:
@@ -79,11 +106,17 @@ async def run_job(socket_path: str, job: ExecutionRequest) -> dict:
     return response
 
 
-async def is_ready(socket_path: str) -> Optional[bool]:
-    """Whether the executor at socket_path answers `ready` with a passing self-test; None if it doesn't answer."""
+async def readiness(socket_path: str) -> Optional[dict]:
+    """
+    The executor at socket_path's `ready` report, as {"ready": whether its self-test passes,
+    "checks": {name: 1 passed, 0 failed, -1 not applicable}}; None if it doesn't answer, or
+    answers nonsense.
+    """
     try:
         report = await asyncio.wait_for(ask_executor(socket_path, {"method": "ready"}), READY_TIMEOUT_S)
-        return report.get("ready") is True
+        return {"ready": report.get("ready") is True,
+                "checks": {str(c["name"]): -1 if c.get("not_applicable") else int(c.get("ok") is True)
+                           for c in report["checks"]}}
     except Exception as e:
         logger.debug("Executor at %s did not answer ready: %s", socket_path, e)
         return None
@@ -102,17 +135,27 @@ class Consumer:
         self._missed: dict = {}            # busy slot -> ready checks in a row it didn't answer
         self._last_check = float("-inf")   # -inf so the first cycle always checks
         self._clocks = host_clock.Clocks(config.executor_sockets)
+        self._exported_checks: dict = {}   # slot -> the names of its checks on the metrics endpoint
+        self.metrics_port: Optional[int] = None    # the endpoint's port, once started
+        SLOTS.set(len(config.executor_sockets))
+        SLOTS_BUSY.set_function(lambda: len(config.executor_sockets) - len(self._free_slots))
+        for slot in config.executor_sockets:
+            SLOT_READY.labels(slot=slot).set(0)     # until its first check: the alert counts on the series
 
     async def start(self) -> None:
         logger.info("Consumer starting (slots=%d, consumer=%s)",
                     len(self._free_slots), self.config.redis.consumer_name)
         self.transport.ensure_group()
+        metrics_server, _ = start_http_server(self.config.metrics_port, addr="127.0.0.1")
+        self.metrics_port = metrics_server.server_port
         try:
             self._clocks.start()
             await self._consume()
             await self._drain()
         finally:
             self._clocks.stop()     # only now: a job still running reads its clock
+            metrics_server.shutdown()
+            metrics_server.server_close()
         self.transport.close()
 
     async def _consume(self) -> None:
@@ -169,6 +212,7 @@ class Consumer:
         keepalive = asyncio.create_task(self._keepalive_loop(job))
         loop = asyncio.get_running_loop()
         executor_failed = False
+        started = time.monotonic()
         try:
             try:
                 response = await run_job(slot, job)
@@ -182,7 +226,10 @@ class Consumer:
             finally:            # answered or not, nothing is left to give up
                 del self._job_tasks[slot]
                 self._missed.pop(slot, None)
-            await loop.run_in_executor(None, self._publish, job_id, response)
+            JOB_SECONDS.labels(job.language, job.task).observe(time.monotonic() - started)
+            if response.get("compile_ms") is not None:
+                COMPILE_SECONDS.labels(job.language).observe(response["compile_ms"] / 1000)
+            await loop.run_in_executor(None, self._publish, job, response)
             # Ack only after a successful publish (skip-on-failure => redelivery).
             await loop.run_in_executor(None, self.transport.ack, job.stream_id, job_id)
         except Exception as e:
@@ -191,22 +238,25 @@ class Consumer:
             keepalive.cancel()
             if executor_failed:
                 if slot in self._ready_slots:
-                    logger.warning("Executor at %s failed; no work until it reports ready", slot)
+                    logger.warning("[%s] Executor at %s failed; no work until it reports ready", job_id, slot)
                 self._ready_slots.discard(slot)
                 self._failed_slots.add(slot)    # an answer already in flight doesn't re-admit it
             self._free_slots.append(slot)
 
-    def _publish(self, job_id: str, response: dict) -> None:
+    def _publish(self, job: ExecutionRequest, response: dict) -> None:
         """COMPLETED with the executor's report; FAILED with its error for a worker failure."""
         status = response.get("status")
         if status == "COMPLETED":
-            logger.info("[%s] Pushing COMPLETED (status_code=%s)", job_id, response["report"].get("status_code"))
-            self.transport.publish(job_id, "COMPLETED", json.dumps(response["report"], indent=2))
+            verdict = str(response["report"].get("status_code"))
+            logger.info("[%s] Pushing COMPLETED (status_code=%s)", job.job_id, verdict)
+            self.transport.publish(job.job_id, "COMPLETED", json.dumps(response["report"], indent=2))
         elif status == "FAILED":
-            logger.info("[%s] Pushing FAILED (%s)", job_id, response.get("error"))
-            self.transport.publish(job_id, "FAILED", error=response.get("error"))
+            verdict = ""                    # a worker failure has none
+            logger.info("[%s] Pushing FAILED (%s)", job.job_id, response.get("error"))
+            self.transport.publish(job.job_id, "FAILED", error=response.get("error"))
         else:
             raise ValueError(f"executor answered with status {status!r}")
+        JOBS.labels(job.language, job.task, status, verdict).inc()
 
     def _reject(self, entry: RejectedEntry) -> None:
         """Publish FAILED for an entry that won't be run, then ack it (unacked if the publish fails)."""
@@ -214,6 +264,7 @@ class Consumer:
             try:
                 self.transport.publish(entry.job_id, "FAILED", error=entry.error)
                 logger.info("[%s] Pushed FAILED (%s)", entry.job_id, entry.error)
+                JOBS.labels(entry.language, entry.task, "FAILED", "").inc()
             except Exception as e:
                 logger.error("[%s] Failed to push FAILED (%s): %s", entry.job_id, entry.error, e)
                 return
@@ -234,9 +285,10 @@ class Consumer:
         self._clocks.revive()
         self._failed_slots.clear()
         slots = self.config.executor_sockets
-        answers = await asyncio.gather(*(is_ready(s) for s in slots))
-        for s, answer in zip(slots, answers):
-            if s not in self._job_tasks or answer is not None:
+        reports = await asyncio.gather(*(readiness(s) for s in slots))
+        for s, report in zip(slots, reports):
+            self._export_checks(s, report["checks"] if report else {})
+            if s not in self._job_tasks or report is not None:
                 self._missed.pop(s, None)
                 continue
             self._missed[s] = self._missed.get(s, 0) + 1
@@ -244,12 +296,20 @@ class Consumer:
                 logger.error("Executor at %s missed %d ready checks in a row during a job; giving it up",
                              s, self._missed[s])
                 self._job_tasks[s].cancel()     # closes the connection; the slot fails (_handle_job)
-        ready = {s for s, ok in zip(slots, answers) if ok} - self._failed_slots
+        ready = {s for s, report in zip(slots, reports) if report and report["ready"]} - self._failed_slots
         for s in ready - self._ready_slots:
             logger.info("Executor at %s is ready", s)
         for s in self._ready_slots - ready:
             logger.warning("Executor at %s is not ready; it gets no work", s)
         self._ready_slots = ready
+        for s in slots:
+            SLOT_READY.labels(slot=s).set(s in ready)
+        try:
+            length, pending = await asyncio.get_running_loop().run_in_executor(None, self.transport.backlog)
+            STREAM_LENGTH.set(length)
+            STREAM_PENDING.set(pending)
+        except Exception as e:
+            logger.warning("Reading the stream's backlog failed: %s", e)
         if not ready or not self._running:     # a draining consumer takes no work
             return
         try:
@@ -258,6 +318,14 @@ class Consumer:
             logger.warning("Liveness heartbeat failed: %s", e)
             self._last_check = float("-inf")
 
+    def _export_checks(self, slot: str, checks: dict) -> None:
+        """Each check of the slot's latest self-test on the metrics endpoint, and none it no longer reports."""
+        for name in self._exported_checks.get(slot, set()) - checks.keys():
+            SELF_TEST_CHECK.remove(slot, name)
+        for name, status in checks.items():
+            SELF_TEST_CHECK.labels(slot=slot, check=name).set(status)
+        self._exported_checks[slot] = set(checks)
+
     async def _keepalive_loop(self, job: ExecutionRequest) -> None:
         """Touch the in-flight entry periodically (a third of the autoclaim threshold)."""
         interval = max(self.config.redis.autoclaim_min_idle_ms / 3000.0, 2.0)
@@ -265,7 +333,7 @@ class Consumer:
             while True:
                 await asyncio.sleep(interval)
                 await asyncio.get_running_loop().run_in_executor(
-                    None, self.transport.touch, job.stream_id)
+                    None, self.transport.touch, job.stream_id, job.job_id)
         except asyncio.CancelledError:
             pass
 

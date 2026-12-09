@@ -48,10 +48,11 @@ time fields below.
 
 ```
 Consumer, on the host (holds the Redis credentials, no judging code):
-main.py        startup: config, validation, logging
-consumer.py    async loop: readiness, free-slot reads, run_job to executors, liveness, keep-alive, draining
+main.py        startup: config, validation, JSON logs on stdout
+consumer.py    async loop: readiness, free-slot reads, run_job to executors, liveness, keep-alive, draining, metrics
 host_clock.py  serves each executor its slot's host clock over a clock connection, from a process per slot (ADR-0006)
-redis_io.py    ALL Redis: consume / ack / touch / beat / publish (at-least-once, 3-delivery limit)
+redis_io.py    ALL Redis: consume / ack / touch / beat / publish / backlog (at-least-once, 3-delivery limit)
+monitoring/    config.alloy: Grafana Alloy on the VM, metrics and logs to Grafana Cloud; alerts.yml: its alert rules
 
 Executor, one per slot in a runsc container (Dockerfile; no secrets, no network):
 executor.py    answers run_job and ready on its unix socket, one job at a time; reads the host clock
@@ -166,7 +167,7 @@ plain `~` for all three keys), and set `REDIS_USERNAME=worker`:
 ```
 ACL SETUSER worker on >LONG_RANDOM_PASSWORD resetkeys resetchannels \
   %RW~stream:pending-submissions %W~stream:execution-results %W~executor:nsjail:heartbeat \
-  -@all +ping +xgroup|create +xreadgroup +xautoclaim +xclaim +xack +xdel +xadd +set
+  -@all +ping +xgroup|create +xreadgroup +xautoclaim +xclaim +xack +xdel +xadd +set +xpending +xlen
 ```
 
 A stolen worker login can then only touch the job queue, write results and
@@ -245,6 +246,27 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 cp .env.example .env.dev    # Redis + EXECUTOR_SOCKETS
 .venv/bin/python main.py --env dev
 ```
+
+The consumer logs JSON lines on stdout (`time`, `level`, `logger`, `message`,
+`job_id` on a job's line, `exception` with a traceback) and serves Prometheus
+metrics on `127.0.0.1:METRICS_PORT` (default 9464), all prefixed
+`codinglemons_worker_`:
+
+| Series | Labels | |
+|---|---|---|
+| `jobs_total` | language, task, status, verdict | results published: `status` as published (`COMPLETED`, or `FAILED` for a worker failure), `verdict` the report's `status_code` (none for `FAILED`); language and task `unknown` for a malformed entry |
+| `job_duration_seconds` | language, task | histogram: from handing a job to its executor to its answer |
+| `compile_duration_seconds` | language | histogram: the compile phase's wall time, as the executor reports it |
+| `slots`, `slots_busy` | | slots, and those holding a job |
+| `slot_ready` | slot | 1 while the slot gets work |
+| `self_test_check_status` | slot, check | the slot's latest self-test: 1 passed, 0 failed, -1 not applicable; none while its executor doesn't answer |
+| `stream_length`, `stream_pending` | | the submission stream's entries not yet acked, and its group's pending list |
+| `redis_errors_total` | | Redis commands that failed |
+
+On the VM, Grafana Alloy (`monitoring/config.alloy`) scrapes them and the VM's
+own metrics into Grafana Cloud, and ships the consumer's journal to Loki.
+`monitoring/alerts.yml` alerts when a slot has not been ready for 20 minutes or
+its series is gone (the VM runbook, section 8).
 
 ## Tests
 

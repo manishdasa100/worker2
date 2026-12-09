@@ -1,0 +1,59 @@
+// Grafana Alloy on the worker VM (ticket 17): the consumer's metrics and logs, and the
+// VM's own metrics, to Grafana Cloud. Install and check it: the VM runbook, section 8.
+//
+// The endpoints and credentials come from Alloy's environment (/etc/default/alloy),
+// never from this file:
+//   GRAFANA_CLOUD_PROMETHEUS_URL   the stack's Prometheus remote-write URL (.../api/prom/push)
+//   GRAFANA_CLOUD_PROMETHEUS_USER  its username (the Prometheus instance ID)
+//   GRAFANA_CLOUD_LOKI_URL         the stack's Loki push URL (.../loki/api/v1/push)
+//   GRAFANA_CLOUD_LOKI_USER        its username (the Loki instance ID)
+//   GRAFANA_CLOUD_TOKEN            an access policy token with metrics:write and logs:write
+
+// The consumer's series (consumer.py, redis_io.py). The port is its METRICS_PORT. The
+// instance label names the VM, as the exporter below does, so two workers' series differ.
+prometheus.scrape "consumer" {
+  targets    = [{"__address__" = "127.0.0.1:9464", "instance" = constants.hostname}]
+  job_name   = "codinglemons-consumer"
+  forward_to = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+// The VM's memory, CPU and disks: ticket 19 reviews a week of its memory before a second slot.
+// Only these collectors: the default set sends many more series than the consumer.
+prometheus.exporter.unix "vm" {
+  set_collectors = ["meminfo", "pressure", "cpu", "loadavg", "filesystem", "diskstats"]
+}
+
+prometheus.scrape "vm" {
+  targets    = prometheus.exporter.unix.vm.targets
+  forward_to = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.remote_write "grafana_cloud" {
+  endpoint {
+    url = sys.env("GRAFANA_CLOUD_PROMETHEUS_URL")
+
+    basic_auth {
+      username = sys.env("GRAFANA_CLOUD_PROMETHEUS_USER")
+      password = sys.env("GRAFANA_CLOUD_TOKEN")
+    }
+  }
+}
+
+// The consumer's JSON lines (main.py), from the journal of its systemd unit (ticket 18).
+// The alloy user must be in the adm and systemd-journal groups, or this reads nothing.
+loki.source.journal "consumer" {
+  matches    = "_SYSTEMD_UNIT=codinglemons-consumer.service"
+  labels     = {service_name = "codinglemons-consumer"}
+  forward_to = [loki.write.grafana_cloud.receiver]
+}
+
+loki.write "grafana_cloud" {
+  endpoint {
+    url = sys.env("GRAFANA_CLOUD_LOKI_URL")
+
+    basic_auth {
+      username = sys.env("GRAFANA_CLOUD_LOKI_USER")
+      password = sys.env("GRAFANA_CLOUD_TOKEN")
+    }
+  }
+}

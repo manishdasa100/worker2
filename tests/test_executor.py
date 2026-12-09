@@ -191,6 +191,7 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(response["status"], "COMPLETED", response)
         report = response["report"]
         self.assertEqual(set(report), REPORT_FIELDS)        # today's report shape
+        self.assertIsInstance(response["compile_ms"], int)  # beside it, for the consumer's metrics (17)
         self.assertEqual(report["status_code"], want, report)
         return report
 

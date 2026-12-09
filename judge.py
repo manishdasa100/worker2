@@ -215,6 +215,7 @@ class Judge:
                     logger.info("[%s] Compilation failed", job_id)
                     report = self._error_report(request, StatusCode.COMPILE_ERROR, "Compilation error")
                     report.compile_error = outcome.error_message
+                    report.compile_ms = outcome.compile_ms
                     return report
 
                 if request.task == "CALIBRATE":
@@ -223,10 +224,12 @@ class Judge:
                     memory_limit = self.config.execution.calibration_memory_limit
                     logger.info("[%s] Calibration limits: time %dms, memory %dMB",
                                 job_id, time_limit_ms, memory_limit)
-                    return await Calibrator(self).run(
+                    report = await Calibrator(self).run(
                         request=request, lang=lang, command=lang.run_command(memory_limit),
                         code_dir=code_dir, time_limit_ms=time_limit_ms,
                         memory_limit=memory_limit, compile_ms=outcome.compile_ms)
+                    report.compile_ms = outcome.compile_ms
+                    return report
 
                 time_limit_ms, memory_limit = self._resolve_limits(request, lang)
                 logger.info("[%s] Limits: time %dms, memory %dMB", job_id, time_limit_ms, memory_limit)
@@ -239,6 +242,7 @@ class Judge:
                     stop_on_failure=(request.task == "SUBMIT_CODE"), checker=request.checker)
 
                 report = self._build_report(request, test_results)
+                report.compile_ms = outcome.compile_ms
                 logger.info("[%s] Complete: status=%s, passed=%d/%d", job_id,
                             report.status_msg, report.total_correct, report.total_testcases)
                 return report

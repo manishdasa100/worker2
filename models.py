@@ -76,6 +76,8 @@ class RejectedEntry:
     stream_id: str
     job_id: Optional[str] = None
     error: str = ""
+    language: str = "unknown"              # the job's, for the metrics, when its body parses
+    task: str = "unknown"
 
 
 @dataclass
@@ -113,6 +115,9 @@ class ExecutionReport:
     internal_error: Optional[str] = None
     calibration: Optional[Dict] = None     # CALIBRATE only
     created_at: float = field(default_factory=time.time)
+    # Not published: the executor sends it beside the report, for the consumer's compile
+    # latency (ticket 17). The compile phase's wall time; None when none ran.
+    compile_ms: Optional[int] = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)

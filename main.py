@@ -11,10 +11,11 @@ happens in the executors (executor.py), reached through EXECUTOR_SOCKETS.
 """
 import argparse
 import asyncio
+import json
 import logging
-import logging.handlers
 import os
 import sys
+from datetime import datetime, timezone
 
 import redis as redis_client
 from redis.exceptions import AuthenticationError, ConnectionError as RedisConnectionError
@@ -23,30 +24,30 @@ from config import WorkerConfig, load_config
 from consumer import Consumer
 
 
+class JsonFormatter(logging.Formatter):
+    """
+    One JSON object per line: time, level, logger, message, the exception if there is
+    one, and job_id on a job's line. A job's line starts with "[%s]", filled by its job id.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        line = {"time": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
+                "level": record.levelname, "logger": record.name, "message": record.getMessage()}
+        # ponytail: a job's line that names its job any other way carries no job_id; pass
+        # extra={"job_id": ...} if one ever has to.
+        if str(record.msg).startswith("[%s]") and isinstance(record.args, tuple) and record.args:
+            line["job_id"] = str(record.args[0])
+        if record.exc_info:
+            line["exception"] = self.formatException(record.exc_info)
+        return json.dumps(line)
+
+
 def setup_logging() -> None:
+    """JSON lines on stdout, which Alloy ships to Loki from the journal (monitoring/config.alloy)."""
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
     level = os.environ.get("LOG_LEVEL", "INFO").upper()
-    log_dir = os.environ.get("LOG_DIR", "/var/log/codinglemons")
-    fmt = logging.Formatter("[%(asctime)s] %(levelname)-7s %(name)-14s — %(message)s", "%Y-%m-%d %H:%M:%S")
-
-    stdout_handler = logging.StreamHandler(sys.stdout)
-    stdout_handler.setFormatter(fmt)
-    handlers = [stdout_handler]
-
-    file_error = None
-    try:
-        os.makedirs(log_dir, exist_ok=True)
-        fh = logging.handlers.TimedRotatingFileHandler(
-            os.path.join(log_dir, "worker.log"), when="midnight", backupCount=10, encoding="utf-8")
-        fh.setFormatter(fmt)
-        handlers.insert(0, fh)
-    except OSError as e:
-        file_error = e
-
-    logging.basicConfig(level=getattr(logging, level, logging.INFO), handlers=handlers)
-    if file_error is not None:
-        logging.getLogger(__name__).warning(
-            "Cannot write logs to %s (%s) — stdout only. Set LOG_DIR to a writable dir.", log_dir, file_error)
-    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    logging.basicConfig(level=getattr(logging, level, logging.INFO), handlers=[handler])
 
 
 def validate_config(config: WorkerConfig) -> None:
@@ -113,9 +114,14 @@ def main() -> None:
     logger.info("  Heartbeat:       %s (every %ds, ttl %ds)", config.redis.heartbeat_key,
                 config.redis.heartbeat_interval, config.redis.heartbeat_ttl)
     logger.info("  Executors:       %s", ", ".join(config.executor_sockets))
+    logger.info("  Metrics:         127.0.0.1:%d", config.metrics_port)
     logger.info("=====================================")
 
-    asyncio.run(Consumer(config).start())
+    try:
+        asyncio.run(Consumer(config).start())
+    except Exception:       # a crash's traceback is a JSON line too, not text on stderr
+        logger.exception("Consumer stopped on an error")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

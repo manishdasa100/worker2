@@ -30,7 +30,8 @@ class FakeTransport:
     def publish(self, job_id, status, report_json=None, error=None): pass
     def close(self): pass
     def beat(self): self.beats += 1
-    def touch(self, stream_id): self.touched.append(stream_id)
+    def touch(self, stream_id, job_id=""): self.touched.append(stream_id)
+    def backlog(self): return 0, 0
 
     def consume(self, max_entries):
         self.reads.append(max_entries)
@@ -46,8 +47,8 @@ class FakeExecutors:
     def __init__(self):
         self.running = {}
 
-    async def is_ready(self, socket_path):
-        return True
+    async def readiness(self, socket_path):
+        return {"ready": True, "checks": {}}
 
     async def run_job(self, socket_path, request):
         done = self.running[request.job_id] = asyncio.Event()
@@ -59,7 +60,7 @@ class FakeExecutors:
 
 
 def jobs(*job_ids):
-    return [SimpleNamespace(job_id=j, stream_id=f"{j}-0") for j in job_ids]
+    return [SimpleNamespace(job_id=j, stream_id=f"{j}-0", language="python", task="RUN_CODE") for j in job_ids]
 
 
 async def until(condition, timeout=5.0):
@@ -77,10 +78,11 @@ class TestReadLoop(unittest.IsolatedAsyncioTestCase):
         config.redis.heartbeat_interval = 0
         config.redis.autoclaim_min_idle_ms = 0     # keep-alive at its 2 s floor
         config.executor_sockets = [f"slot{i}.sock" for i in range(slots)]
+        config.metrics_port = 0
         consumer = Consumer(config)
         consumer.transport = FakeTransport(batches)
         executors = FakeExecutors()
-        patch = mock.patch.multiple("consumer", run_job=executors.run_job, is_ready=executors.is_ready)
+        patch = mock.patch.multiple("consumer", run_job=executors.run_job, readiness=executors.readiness)
         patch.start()
         runner = asyncio.create_task(consumer.start())
 

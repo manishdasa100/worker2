@@ -122,6 +122,8 @@ class WorkerConfig:
     missed_ready_checks: int = 3
     # Consumer: one executor socket per slot; the slot count is their number.
     executor_sockets: List[str] = field(default_factory=lambda: ["/run/codinglemons/slot1/executor.sock"])
+    # The consumer's Prometheus metrics, on 127.0.0.1 only: Alloy scrapes them on the same VM (ticket 17).
+    metrics_port: int = 9464
 
 
 def _int(name: str, default: int) -> int:
@@ -146,6 +148,7 @@ def load_config(env_file: Optional[str]) -> WorkerConfig:
                                                — the timing self-test's baseline and tolerances
         BETWEEN_JAILS_TIMEOUT_S                — the executor's progress timer between two jails
         MISSED_READY_CHECKS                    — the consumer's ready checks before it gives up a job
+        METRICS_PORT                           — the consumer's metrics endpoint, on 127.0.0.1
     NSJAIL_CONFIG_PATH (worker1's single profile) is still accepted as a
     fallback for the run profile.
 
@@ -239,6 +242,7 @@ def load_config(env_file: Optional[str]) -> WorkerConfig:
 
     c.max_consecutive_errors = _int("MAX_CONSECUTIVE_ERRORS", c.max_consecutive_errors)
     c.missed_ready_checks = _int("MISSED_READY_CHECKS", c.missed_ready_checks)
+    c.metrics_port = _int("METRICS_PORT", c.metrics_port)
     sockets = os.environ.get("EXECUTOR_SOCKETS")
     if sockets is not None:
         c.executor_sockets = [p.strip() for p in sockets.split(",") if p.strip()]
