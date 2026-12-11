@@ -329,7 +329,10 @@ EXECUTOR_REPO=<region>.ocir.io/<namespace>/codinglemons-executor deploy/push-ima
 It builds `git archive HEAD` (a clean checkout of the commit, never the working
 tree) for `linux/amd64`, and tags it with the commit. It refuses a tag that is
 already in the registry, so the image a commit names never changes. A machine
-whose Docker bridge can't resolve names adds `--network=host`.
+whose Docker bridge can't resolve names adds `--network=host`. Every toolchain
+is pinned, Ubuntu's packages by an archive snapshot (the Dockerfile's base
+stage): when Ubuntu's snapshot service is down, a build without those layers in
+its cache fails and pushes nothing, and the VM keeps running its image.
 
 **The VM, once.** The VM runbook (`.scratch/gvisor-executor/issues/vm-runbook.md`,
 sections 5 and 6) has every step and its checks:

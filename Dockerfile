@@ -4,11 +4,29 @@
 #   docker build -t codinglemons-executor .      # local: the Seam A harness does this
 #   deploy/push-image.sh                          # production: built off the VM, pushed to OCIR
 #
-# Pinned: nsjail by commit; Go, Node and Rust by exact version and sha256; Python 3.12,
-# GCC 13 and Java 21 by major version, through Ubuntu 24.04's package names. The image
-# pushed under its commit's tag is what pins the rest for a deploy.
+# Pinned: nsjail by commit; Go, Node and Rust by exact version and sha256; the rest
+# (Python 3.12, GCC 13, Java 21, tini, the libraries) by the base stage's Ubuntu image
+# digest and archive snapshot. A rebuild of a commit gets the same toolchains.
 
-FROM ubuntu:24.04 AS nsjail
+# Every stage starts here. apt installs from Ubuntu's archive as it was at UBUNTU_SNAPSHOT,
+# and from nowhere else: the snapshot server is apt's only source. (apt's own
+# APT::Snapshot also fetches indexes from the live mirrors, so a build would hang on them too.)
+# To take Ubuntu's updates, move the digest and the snapshot on purpose, and run the test
+# suites. If the snapshot service is down, a build fails at apt-get update: Error-Mode "any"
+# fails it on any index it can't fetch, where apt would otherwise go on with the rest.
+# Layers already in Docker's build cache don't reach the service, so only a build without
+# them needs it.
+# The image has no CA certificates to check the snapshot server's TLS. apt doesn't rely on
+# TLS: it checks every index and package against the archive's signing key, in the image.
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS base
+ARG UBUNTU_SNAPSHOT=20261209T000000Z
+# The grep fails the build on any source left on a live mirror, such as a new base image's.
+RUN sed -i "s|^URIs: .*|URIs: https://snapshot.ubuntu.com/ubuntu/$UBUNTU_SNAPSHOT/|" /etc/apt/sources.list.d/ubuntu.sources \
+ && ! grep -rhs '^URIs:\|^deb' /etc/apt/sources.list /etc/apt/sources.list.d | grep -v "snapshot.ubuntu.com/ubuntu/$UBUNTU_SNAPSHOT/" \
+ && printf '%s\n' 'APT::Update::Error-Mode "any";' 'Acquire::https::snapshot.ubuntu.com::Verify-Peer "false";' \
+        > /etc/apt/apt.conf.d/50snapshot
+
+FROM base AS nsjail
 # nsjail tag 3.6
 ARG NSJAIL_COMMIT=f78475530b46d0186111a9096b30725f816b55fe
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -19,7 +37,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && git -C /nsjail submodule update --init \
  && make -C /nsjail -j2
 
-FROM ubuntu:24.04 AS go
+FROM base AS go
 # Go 1.24, the official release, checked against go.dev's published sha256. The
 # standard library is compiled once here (CGO off, so every binary links static)
 # into its own cache, with an importcfg naming each package's archive: jobs
@@ -41,7 +59,7 @@ COPY probe/probe.go /probe/probe.go
 RUN cd /probe && env -i PATH=/usr/local/go/bin:/usr/bin:/bin HOME=/tmp GOCACHE=/tmp/cache \
         GOTOOLCHAIN=local CGO_ENABLED=0 go build -trimpath -o /probe/probe probe.go
 
-FROM ubuntu:24.04 AS node
+FROM base AS node
 # Node 22 LTS, the official release, checked against nodejs.org's SHASUMS256.txt.
 # Only the node binary is kept: no npm, no bundled node_modules.
 ARG NODE_VERSION=22.23.5
@@ -52,7 +70,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
  && mkdir -p /opt/node/bin \
  && tar -xJf /node.txz -C /opt/node/bin --strip-components=2 "node-v${NODE_VERSION}-linux-x64/bin/node"
 
-FROM ubuntu:24.04 AS rust
+FROM base AS rust
 # Rust stable, exactly pinned: just rustc and the x86_64 gnu standard library, from
 # static.rust-lang.org's tarballs, checked against their published sha256.
 ARG RUST_VERSION=1.100.0
@@ -74,8 +92,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 RUN cd /opt/rust && rm -rf share etc libexec bin/rust-gdb bin/rust-gdbgui bin/rust-lldb bin/rustdoc \
         lib/rustlib/etc lib/rustlib/x86_64-unknown-linux-gnu/bin lib/rustlib/[!x]*
 
-FROM ubuntu:24.04
-# Toolchains, pinned by major version through the 24.04 package names: Python 3.12
+FROM base
+# Toolchains, by their 24.04 package names, at the base stage's snapshot: Python 3.12
 # (python3), GCC 13 for C and C++ (g++-13 brings gcc-13 and the static libc and
 # libstdc++), Java 21. tini is PID 1 (29): it reaps a jail's program that outlives
 # its nsjail, which the executor, PID 1 without it, never would.
