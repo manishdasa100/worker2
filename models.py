@@ -76,6 +76,8 @@ class RejectedEntry:
     stream_id: str
     job_id: Optional[str] = None
     error: str = ""
+    language: str = "unknown"              # the job's, for the metrics, when its body parses
+    task: str = "unknown"
 
 
 @dataclass
@@ -84,14 +86,14 @@ class TestCaseResult:
     status: TestStatus
     input_data: str = ""
     expected_output: str = ""
-    actual_output: str = ""
-    std_output: str = ""                   # Debug output (everything but the answer line)
+    actual_output: str = ""                # The answer as the driver wrote it (any number of lines)
+    std_output: str = ""                   # Debug output: everything the program printed
     stderr: str = ""
     runtime_ms: int = 0
     memory_mb: int = 0
     error_message: Optional[str] = None
-    reason: Optional[str] = None           # Why it didn't pass: "exit code 1", "signal SIGSEGV", ...
-    cpu_ms: int = 0
+    reason: Optional[str] = None           # Error or limit that failed it: "exit code 1", ...; None for a plain mismatch
+    time_ms: int = 0                       # The judged time: the host clock over the jail, less an empty jail's
 
 
 @dataclass
@@ -113,6 +115,9 @@ class ExecutionReport:
     internal_error: Optional[str] = None
     calibration: Optional[Dict] = None     # CALIBRATE only
     created_at: float = field(default_factory=time.time)
+    # Not published: the executor sends it beside the report, for the consumer's compile
+    # latency (ticket 17). The compile phase's wall time; None when none ran.
+    compile_ms: Optional[int] = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)

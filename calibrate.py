@@ -6,12 +6,19 @@ output verified each run), derives a concrete limit recommendation, and — if
 slowCode/hogCode were supplied — verifies the derived time/memory limit rejects
 the wrong complexity class with a decisive gap.
 
-Uses the Judge's sandbox primitives (run one test, evaluate, compile). Logic is
-preserved from worker1; the only change is that adversary solutions compile
-through the sandbox (judge._compile) rather than a host subprocess.
+The recommendation is a budget (CONTEXT.md): the reference's own share, in C++
+terms, in judged time (ADR-0006). Measurements include the runtime's start-up and
+footprint, so its time is divided by the language's time multiplier and its
+memory baseline taken off before the margins; judging puts both back. The gap
+checks compare slow/hog code against the enforced limits that budget becomes.
+For C, C++ and Rust (x1, no baseline) this is worker1's arithmetic unchanged.
+
+Uses the Judge's sandbox primitives (run one test, evaluate, compile); slow and
+hog code compile through the sandbox (judge._compile), never on the host.
 """
 import asyncio
 import logging
+import math
 import os
 import shutil
 import socket
@@ -23,6 +30,11 @@ from models import ExecutionReport, StatusCode, TestStatus
 logger = logging.getLogger(__name__)
 
 _RUNTIME_VERSIONS: dict = {}
+
+
+def fastest(entries, metric) -> int:
+    """The slowest test case's fastest run, in one sampled metric (a failed sample counts)."""
+    return max((min(s[metric] for s in e["samples"]) for e in entries if e["samples"]), default=0)
 
 
 class Calibrator:
@@ -81,7 +93,7 @@ class Calibrator:
         entries = []
         for i, test_case in enumerate(test_cases):
             input_data = test_case.get("input", "")
-            expected = test_case.get("expectedOutput", "").strip()
+            expected = test_case.get("expectedOutput", "").rstrip()
             entry = {"index": i, "verified": False, "samples": []}
             entries.append(entry)
             logger.info("[%s] Calibrating %s test case %d/%d (%d runs)",
@@ -90,32 +102,35 @@ class Calibrator:
                 sr = await self.sandbox.run(command=command, code_dir=code_dir, toolchain=lang.run_toolchain,
                                             stdin_data=input_data,
                                             time_limit_ms=time_limit_ms, memory_limit=memory_limit)
-                tc = self.judge._evaluate_test_case(i, sr, input_data, expected, lang.oom_error_markers,
+                tc = self.judge._evaluate_test_case(i, sr, input_data, expected, lang,
                                                     checker)
                 entry["samples"].append({"run": run_no, "runtime_ms": sr.runtime_ms, "driver_ms": sr.driver_ms,
-                                         "wall_ms": sr.wall_ms,
-                                         "cpu_ms": sr.cpu_ms, "memory_mb": sr.peak_memory_mb})
+                                         "wall_ms": sr.wall_ms, "time_ms": sr.time_ms,
+                                         "memory_mb": sr.peak_memory_mb})
                 if tc.status != TestStatus.PASSED:
                     return entries, tc
             entry["verified"] = True
-            for metric in ("runtime_ms", "cpu_ms", "memory_mb"):
+            for metric in ("runtime_ms", "time_ms", "memory_mb"):
                 values = [s[metric] for s in entry["samples"]]
                 entry[f"{metric}_stats"] = {"min": min(values), "median": statistics.median(values), "max": max(values)}
         return entries, None
 
     async def _recommend_limits(self, request, lang, code_dir, verified_entries, memory_limit, runs):
         cfg = self.config.execution
-        t_ref = max((e["cpu_ms_stats"]["min"] for e in verified_entries), default=0)
+        t_ref = fastest(verified_entries, "time_ms")
         mem_ref = max((e["memory_mb_stats"]["max"] for e in verified_entries), default=0)
-        raw_time = max(cfg.calibration_time_floor_ms, int(cfg.calibration_time_margin * t_ref))
+        own_time = t_ref / lang.time_multiplier
+        own_memory = max(0, mem_ref - lang.memory_baseline_mb)
+        raw_time = max(cfg.calibration_time_floor_ms, int(cfg.calibration_time_margin * own_time))
         time_ms = self._round_up_nice(raw_time)
-        memory_mb = max(cfg.calibration_memory_floor_mb, int(cfg.calibration_memory_margin * mem_ref))
+        memory_mb = max(cfg.calibration_memory_floor_mb, int(cfg.calibration_memory_margin * own_memory))
 
-        rec = {"reference_cpu_ms": t_ref, "reference_memory_mb": mem_ref,
+        rec = {"reference_time_ms": t_ref, "reference_memory_mb": mem_ref,
+               "time_multiplier": lang.time_multiplier, "memory_baseline_mb": lang.memory_baseline_mb,
                "time_margin": cfg.calibration_time_margin, "memory_margin": cfg.calibration_memory_margin,
                "time_limit_ms": time_ms, "memory_limit_mb": memory_mb,
                "gap_verified": None, "time_gap_ok": None, "memory_gap_ok": None,
-               "slow_code_cpu_ms": None, "hog_code_memory_mb": None, "notes": []}
+               "slow_code_time_ms": None, "hog_code_memory_mb": None, "notes": []}
 
         performed = []
         if request.slow_code:
@@ -133,37 +148,37 @@ class Calibrator:
         return rec
 
     async def _verify_time_gap(self, request, lang, code_dir, rec, memory_limit, runs):
-        time_ms = rec["time_limit_ms"]
-        cpu_cap_ms = 2 * time_ms + 1000
+        time_ms = math.ceil(rec["time_limit_ms"] * lang.time_multiplier)   # the enforced limit
+        time_cap_ms = 2 * time_ms + 1000
         entries = await self._measure_adversary(request, lang, code_dir, request.slow_code, "slow",
-                                                 rec, "time_gap_ok", runs, cpu_cap_ms, memory_limit)
+                                                 rec, "time_gap_ok", runs, time_cap_ms, memory_limit)
         if entries is None:
             return
-        slow_cpu = max((min(s["cpu_ms"] for s in e["samples"]) for e in entries if e["samples"]), default=0)
-        rec["slow_code_cpu_ms"] = slow_cpu
-        rec["time_gap_ok"] = slow_cpu >= 2 * time_ms
+        slow_time = rec["slow_code_time_ms"] = fastest(entries, "time_ms")
+        rec["time_gap_ok"] = slow_time >= 2 * time_ms
         if not rec["time_gap_ok"]:
-            rec["notes"].append(f"Time gap too small: slow used {slow_cpu}ms CPU vs 2x budget {2*time_ms}ms. "
-                                f"Strengthen test data — do NOT lower the limit.")
+            rec["notes"].append(f"Time gap too small: slow took {slow_time}ms judged time vs 2x the enforced limit "
+                                f"{2*time_ms}ms. Strengthen test data — do NOT lower the limit.")
 
     async def _verify_memory_gap(self, request, lang, code_dir, rec, runs):
         cfg = self.config.execution
         memory_mb = rec["memory_limit_mb"]
-        mem_cap = min(2 * memory_mb + 64, cfg.calibration_memory_limit)
+        mem_cap = min(lang.memory_baseline_mb + 2 * memory_mb + 64, cfg.calibration_memory_limit)
         entries = await self._measure_adversary(request, lang, code_dir, request.hog_code, "hog",
                                                  rec, "memory_gap_ok", min(runs, 2),
                                                  cfg.calibration_time_limit * 1000, mem_cap)
         if entries is None:
             return
-        hog_mem = max((min(s["memory_mb"] for s in e["samples"]) for e in entries if e["samples"]), default=0)
+        hog_mem = fastest(entries, "memory_mb")
         rec["hog_code_memory_mb"] = hog_mem
+        hog_mem -= lang.memory_baseline_mb   # its own share, as the budget is
         rec["memory_gap_ok"] = hog_mem >= 2 * memory_mb
         if not rec["memory_gap_ok"]:
-            rec["notes"].append(f"Memory gap too small: hog peaked at {hog_mem}MB vs 2x limit {2*memory_mb}MB. "
+            rec["notes"].append(f"Memory gap too small: hog peaked at {hog_mem}MB above its baseline vs 2x the budget {2*memory_mb}MB. "
                                 f"Strengthen test data — do NOT raise the limit.")
 
     async def _measure_adversary(self, request, lang, code_dir, code, label, rec, ok_key,
-                                 runs, cpu_cap_ms, mem_cap_mb):
+                                 runs, time_cap_ms, mem_cap_mb):
         """Compile + measure an adversary (slow/hog) in a sibling dir. Compiles in-jail."""
         adv_dir = os.path.join(os.path.dirname(code_dir), label)
         try:
@@ -176,7 +191,7 @@ class Calibrator:
                 return None
             cmd = lang.run_command(mem_cap_mb)
             entries, _ = await self._measure_solution(request.job_id, label, lang, cmd, adv_dir,
-                                                       request.test_cases, runs, cpu_cap_ms, mem_cap_mb,
+                                                       request.test_cases, runs, time_cap_ms, mem_cap_mb,
                                                        request.checker)
             return entries
         finally:

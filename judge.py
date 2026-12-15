@@ -7,7 +7,9 @@ aggregate. A job that fails validation is a worker failure: nothing runs and
 nothing is clamped.
 
 SUBMIT_CODE stops at the first failing test; RUN_CODE runs all and reports
-the worst by precedence; CALIBRATE is delegated to calibrate.Calibrator.
+the worst by precedence; CALIBRATE is delegated to calibrate.Calibrator. In
+SUBMIT_CODE and RUN_CODE a test case that ends in the overshoot runs again
+(runs_again); CALIBRATE has no overshoot and takes the fastest of its runs.
 
 Verdict classification is preserved verbatim from worker1 (it matches what the
 backend expects). The structural change is that compilation runs through
@@ -16,6 +18,7 @@ sandbox.compile() instead of a host subprocess.
 import asyncio
 import logging
 import math
+import re
 import signal
 import time
 from dataclasses import dataclass
@@ -30,12 +33,23 @@ from models import (
     TestCaseResult,
     TestStatus,
 )
-from sandbox import NsjailSandbox, SandboxResult, workspace
+from sandbox import NsjailSandbox, SandboxResult, wall_limit_for, workspace
 
 logger = logging.getLogger(__name__)
 
 CHECKER_MODES = ("exact", "tokens", "float")
 DEFAULT_EPSILON = 1e-6
+RERUNS = 2   # at most this many more runs for a test case that ends in the overshoot
+
+
+def runs_again(times_ms: List[int], limit_ms: int, overshoot_ms: int) -> bool:
+    """
+    Whether a test case runs again, given the judged times of its runs so far
+    (ticket 23). The latest run decides: under the limit it is kept, and past the
+    overshoot it is Time Limit Exceeded. In the overshoot it runs again, at most
+    RERUNS times, and the last of those is Time Limit Exceeded too.
+    """
+    return len(times_ms) <= RERUNS and limit_ms < times_ms[-1] <= limit_ms + overshoot_ms
 
 
 def checker_error(checker) -> Optional[str]:
@@ -56,13 +70,14 @@ def checker_error(checker) -> Optional[str]:
 
 def answer_matches(answer: str, expected: str, checker: Optional[dict]) -> bool:
     """
-    Compare the answer line with the expected output (both stripped) by the
-    checker's mode: exact, tokens (whitespace-separated), or float (tokens, numeric
-    ones within an absolute or relative epsilon of the expected value).
+    Compare the answer with the expected output by the checker's mode. exact: line
+    by line (see answer_lines); tokens: whitespace-separated, line breaks ignored;
+    float: tokens, numeric ones within an absolute or relative epsilon of the
+    expected value.
     """
     mode = (checker or {}).get("mode", "exact")
     if mode == "exact":
-        return answer == expected
+        return answer_lines(answer) == answer_lines(expected)
     got, want = answer.split(), expected.split()
     if len(got) != len(want):
         return False
@@ -73,6 +88,17 @@ def answer_matches(answer: str, expected: str, checker: Optional[dict]) -> bool:
     return all(g == w or floats_close(g, w, abs_eps, rel_eps) for g, w in zip(got, want))
 
 
+def answer_lines(text: str) -> List[str]:
+    """
+    text's lines as exact compares them: \r\n and a lone \r read as \n, leading
+    spaces kept, trailing spaces and trailing blank lines dropped.
+    """
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
 def floats_close(got: str, want: str, abs_eps: float, rel_eps: float) -> bool:
     try:
         x, y = float(got), float(want)
@@ -81,6 +107,23 @@ def floats_close(got: str, want: str, abs_eps: float, rel_eps: float) -> bool:
     if not (math.isfinite(x) and math.isfinite(y)):
         return False
     return abs(x - y) <= max(abs_eps, rel_eps * abs(y))
+
+
+def error_name(stderr: str, lang) -> Optional[str]:
+    """
+    What a Runtime Error's reason names, from the error that ended the program: the last
+    one in stderr. "stack limit exceeded" if that is lang's stack overflow, else the group
+    that matched in lang's error_name_pattern's last match, at most 80 characters.
+    """
+    def last_match(pattern):
+        matches = list(re.finditer(pattern, stderr, re.MULTILINE)) if pattern else []
+        return matches[-1] if matches else None
+
+    name, overflow = last_match(lang.error_name_pattern), last_match(lang.stack_overflow_pattern)
+    # A Python traceback's name match starts at its first line, so the overflow's line inside it comes after.
+    if overflow and (not name or overflow.start() >= name.start()):
+        return "stack limit exceeded"
+    return name.group(name.lastindex)[:80] if name else None
 
 
 def signal_name(number: int) -> str:
@@ -107,19 +150,25 @@ class Judge:
     async def _compile(self, lang, code_dir: str) -> CompileOutcome:
         """
         Compile inside the jail (no host FS, no network, cgroup-bounded), one jail
-        per compile command, sharing one compile CPU limit. Maps the first failing
-        command's sandbox result to a compile verdict:
+        per compile command. The commands share one time budget, COMPILE_TIMEOUT of
+        judged time, and one wall budget, 2 x that + 1 s: each gets what is left, and
+        none starts once either is spent. Maps the first failing command's sandbox
+        result to a compile verdict:
           no commands       -> nothing to compile, trivially ok
           time_limit_hit    -> compile time limit (likely a compile bomb)
           oom_killed        -> compile exceeded its memory limit
           exit != 0         -> compiler diagnostics (stderr, else stdout: Go's compiler prints there)
         """
         started = time.monotonic()
-        compile_cpu_left_ms = self.config.execution.compile_timeout * 1000
+        time_left_ms = self.config.execution.compile_timeout * 1000
+        wall_end = started + wall_limit_for(time_left_ms) / 1000
         for command in lang.compile_commands():
+            wall_left_ms = int((wall_end - time.monotonic()) * 1000)
+            if time_left_ms <= 0 or wall_left_ms <= 0:     # the commands before used it all
+                return CompileOutcome(False, "Compilation timed out", int((time.monotonic() - started) * 1000))
             sr = await self.sandbox.compile(
                 command=command, code_dir=code_dir, toolchain=lang.compile_toolchain,
-                time_limit_ms=compile_cpu_left_ms,
+                time_limit_ms=time_left_ms, wall_limit_ms=wall_left_ms,
                 memory_limit=self.config.execution.compile_memory_limit,
             )
             compile_ms = int((time.monotonic() - started) * 1000)
@@ -134,7 +183,7 @@ class Judge:
             if sr.exit_code != 0:
                 msg = (sr.stderr or sr.stdout or "Compilation error").strip()
                 return CompileOutcome(False, msg[: self.config.execution.max_output_bytes], compile_ms)
-            compile_cpu_left_ms = max(1, compile_cpu_left_ms - sr.cpu_ms)
+            time_left_ms -= sr.time_ms
         return CompileOutcome(ok=True, compile_ms=int((time.monotonic() - started) * 1000))
 
     # ---- main entry ---------------------------------------------------------
@@ -166,6 +215,7 @@ class Judge:
                     logger.info("[%s] Compilation failed", job_id)
                     report = self._error_report(request, StatusCode.COMPILE_ERROR, "Compilation error")
                     report.compile_error = outcome.error_message
+                    report.compile_ms = outcome.compile_ms
                     return report
 
                 if request.task == "CALIBRATE":
@@ -174,22 +224,25 @@ class Judge:
                     memory_limit = self.config.execution.calibration_memory_limit
                     logger.info("[%s] Calibration limits: time %dms, memory %dMB",
                                 job_id, time_limit_ms, memory_limit)
-                    return await Calibrator(self).run(
+                    report = await Calibrator(self).run(
                         request=request, lang=lang, command=lang.run_command(memory_limit),
                         code_dir=code_dir, time_limit_ms=time_limit_ms,
                         memory_limit=memory_limit, compile_ms=outcome.compile_ms)
+                    report.compile_ms = outcome.compile_ms
+                    return report
 
                 time_limit_ms, memory_limit = self._resolve_limits(request, lang)
-                logger.info("[%s] Limits: cpu %dms, memory %dMB", job_id, time_limit_ms, memory_limit)
+                logger.info("[%s] Limits: time %dms, memory %dMB", job_id, time_limit_ms, memory_limit)
 
                 test_results = await self._run_test_cases(
                     job_id=job_id, command=lang.run_command(memory_limit), code_dir=code_dir,
                     toolchain=lang.run_toolchain,
                     test_cases=request.test_cases, time_limit_ms=time_limit_ms,
-                    memory_limit=memory_limit, oom_markers=lang.oom_error_markers,
+                    memory_limit=memory_limit, lang=lang,
                     stop_on_failure=(request.task == "SUBMIT_CODE"), checker=request.checker)
 
                 report = self._build_report(request, test_results)
+                report.compile_ms = outcome.compile_ms
                 logger.info("[%s] Complete: status=%s, passed=%d/%d", job_id,
                             report.status_msg, report.total_correct, report.total_testcases)
                 return report
@@ -240,14 +293,26 @@ class Judge:
     # ---- running + classification (preserved from worker1) ------------------
 
     async def _run_test_cases(self, job_id, command, code_dir, toolchain, test_cases, time_limit_ms,
-                              memory_limit, oom_markers, stop_on_failure, checker) -> List[TestCaseResult]:
+                              memory_limit, lang, stop_on_failure, checker) -> List[TestCaseResult]:
+        cfg = self.config.execution
+        overshoot_ms = max(math.ceil(time_limit_ms * cfg.overshoot_percent / 100), cfg.overshoot_min_ms)
         results = []
         for i, test_case in enumerate(test_cases):
             input_data = test_case.get("input", "")
-            expected_output = test_case.get("expectedOutput", "").strip()
-            sr = await self.sandbox.run(command=command, code_dir=code_dir, toolchain=toolchain, stdin_data=input_data,
-                                        time_limit_ms=time_limit_ms, memory_limit=memory_limit)
-            tc = self._evaluate_test_case(i, sr, input_data, expected_output, oom_markers, checker)
+            expected_output = test_case.get("expectedOutput", "").rstrip()
+            times_ms = []
+            while True:
+                sr = await self.sandbox.run(command=command, code_dir=code_dir, toolchain=toolchain,
+                                            stdin_data=input_data, time_limit_ms=time_limit_ms,
+                                            overshoot_ms=overshoot_ms, memory_limit=memory_limit)
+                times_ms.append(sr.time_ms)
+                # Only the judged time can send a run back: a wall-limit kill, a forbidden
+                # syscall, or a memory or output kill decides alone.
+                if sr.time_limit_hit != "cpu" or not runs_again(times_ms, time_limit_ms, overshoot_ms):
+                    break
+                logger.info("[%s] Test case %d ended in the overshoot at %d ms judged (limit %d ms): "
+                            "running it again", job_id, i, sr.time_ms, time_limit_ms)
+            tc = self._evaluate_test_case(i, sr, input_data, expected_output, lang, checker)
             results.append(tc)
             if stop_on_failure and tc.status != TestStatus.PASSED:
                 logger.info("[%s] Test case %d failed, stopping (SUBMIT_CODE)", job_id, i)
@@ -255,12 +320,12 @@ class Judge:
         return results
 
     def _evaluate_test_case(self, index, sandbox_result: SandboxResult, input_data,
-                            expected_output, oom_markers=(), checker=None) -> TestCaseResult:
+                            expected_output, lang, checker=None) -> TestCaseResult:
         cap = self.config.execution.max_output_bytes
         partial_stdout = sandbox_result.stdout[:cap]
         partial_stderr = (sandbox_result.stderr or "")[:cap]
         measured = dict(runtime_ms=sandbox_result.runtime_ms, memory_mb=sandbox_result.peak_memory_mb,
-                        cpu_ms=sandbox_result.cpu_ms)
+                        time_ms=sandbox_result.time_ms)
 
         if sandbox_result.output_exceeded:
             return TestCaseResult(index, TestStatus.OUTPUT_LIMIT, input_data, expected_output,
@@ -271,7 +336,7 @@ class Judge:
                                   std_output=partial_stdout, stderr=partial_stderr,
                                   reason=f"{sandbox_result.time_limit_hit} time limit exceeded", **measured)
 
-        runtime_oom = any(m in (sandbox_result.stderr or "") for m in oom_markers)
+        runtime_oom = any(m in (sandbox_result.stderr or "") for m in lang.oom_error_markers)
         if sandbox_result.oom_killed or (sandbox_result.exit_code != 0 and runtime_oom):
             return TestCaseResult(index, TestStatus.MEMORY_EXCEED, input_data, expected_output,
                                   std_output=partial_stdout, stderr=partial_stderr,
@@ -283,7 +348,7 @@ class Judge:
             return TestCaseResult(index, TestStatus.ERROR, input_data, expected_output,
                                   stderr=partial_stderr, error_message="Sandbox failed to execute",
                                   reason="jail failed to execute", runtime_ms=sandbox_result.runtime_ms,
-                                  cpu_ms=sandbox_result.cpu_ms)
+                                  time_ms=sandbox_result.time_ms)
 
         if sandbox_result.exit_code != 0:
             stderr = sandbox_result.stderr.strip() if sandbox_result.stderr else ""
@@ -297,27 +362,28 @@ class Judge:
             else:
                 error_msg = f"Runtime error (exit code {sandbox_result.exit_code})" + (f"\n{stderr}" if stderr else "")
                 reason = f"exit code {sandbox_result.exit_code}"
+            # Only stderr: debug output and the answer can't fake a name.
+            name = error_name(sandbox_result.stderr or "", lang)
+            if name and sandbox_result.signal != signal.SIGSYS:
+                reason += f": {name}"
             return TestCaseResult(index, TestStatus.RUNTIME_ERROR, input_data, expected_output,
                                   std_output=sandbox_result.stdout, stderr=stderr, error_message=error_msg,
                                   reason=reason, **measured)
 
-        stdout = sandbox_result.stdout
-        # Answer = last non-empty line; everything before it is debug output.
-        non_empty = [ln for ln in stdout.rstrip("\n").split("\n") if ln.strip()]
-        if not non_empty:
-            actual_output, std_output = "", ""
-        else:
-            actual_output = non_empty[-1].strip()
-            std_output = "\n".join(non_empty[:-1])
+        # Only now the answer (ADR-0005): everything printed is debug output.
+        if sandbox_result.answer is None:
+            return TestCaseResult(index, TestStatus.FAILED, input_data, expected_output,
+                                  std_output=partial_stdout, reason="no answer written", **measured)
+        if sandbox_result.answer_exceeded:
+            return TestCaseResult(index, TestStatus.OUTPUT_LIMIT, input_data, expected_output,
+                                  std_output=partial_stdout, reason="answer limit exceeded", **measured)
 
-        # No expected output (RUN_CODE without one) passes whatever was printed.
-        if not expected_output or answer_matches(actual_output, expected_output, checker):
-            status, reason = TestStatus.PASSED, None
-        else:
-            status, reason = TestStatus.FAILED, "answer line differs from the expected output"
-
-        return TestCaseResult(index, status, input_data, expected_output, actual_output=actual_output,
-                              std_output=std_output, reason=reason, **measured)
+        answer = sandbox_result.answer
+        # No expected output (RUN_CODE without one) passes whatever was written.
+        # A plain mismatch is Wrong Answer with no reason: reasons are for errors and limits.
+        passed = not expected_output or answer_matches(answer, expected_output, checker)
+        return TestCaseResult(index, TestStatus.PASSED if passed else TestStatus.FAILED, input_data,
+                              expected_output, actual_output=answer, std_output=partial_stdout, **measured)
 
     def _resolve_status(self, tc: TestCaseResult):
         if tc.status == TestStatus.ERROR:

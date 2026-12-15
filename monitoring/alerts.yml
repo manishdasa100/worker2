@@ -1,0 +1,21 @@
+# Alert rules for the Grafana Cloud stack's Prometheus (ticket 17), beside the Alloy
+# configuration that sends it the series. Load them with mimirtool: the VM runbook, section 8.
+groups:
+  - name: codinglemons-worker
+    rules:
+      # A slot that has not been ready for 20 minutes: one startup self-test (1-2 minutes),
+      # one retry interval (SELF_TEST_INTERVAL_S, 10 minutes) and one retry run, plus margin
+      # for a slower VM. A failure that passes its first retry doesn't alert. A wedged
+      # executor (28) stays not ready too.
+      # An absent series alerts as well: a consumer or VM that is down exports nothing, so a
+      # rule on the value alone would stay silent exactly when the worker is gone. After a
+      # VM dies, the series counts as gone 5 minutes after its last sample.
+      # codinglemons_worker_self_test_check_status{slot=...} == 0 says which check failed.
+      # ponytail: absent() covers one worker VM; with several it fires only once all are
+      # gone. Key it by instance (the VM's hostname, config.alloy) when a second worker joins.
+      - alert: WorkerSlotNotReady
+        expr: codinglemons_worker_slot_ready == 0 or absent(codinglemons_worker_slot_ready)
+        for: 20m
+        annotations:
+          summary: "Worker slot {{ $labels.slot }} has taken no work for 20 minutes (no slot named: the consumer or the VM is down)"
+          description: "Its self-test checks: codinglemons_worker_self_test_check_status. Wedged or down: VM runbook, sections 6 and 8."

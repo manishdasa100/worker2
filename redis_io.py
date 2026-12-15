@@ -16,14 +16,18 @@ Delivery semantics (worker1's, plus the delivery limit):
 
 All methods here are synchronous (thin Redis calls). The consumer runs the
 blocking ones (consume, publish) in a thread to keep the event loop free.
+
+Every Redis command that fails is counted in codinglemons_worker_redis_errors_total
+(ticket 17), whoever catches the error.
 """
 import json
 import logging
 import time
 from typing import List, Optional, Tuple
 
+from prometheus_client import Counter
 from redis import Redis
-from redis.exceptions import ResponseError
+from redis.exceptions import RedisError, ResponseError
 
 from config import RedisConfig
 from models import (
@@ -37,11 +41,25 @@ logger = logging.getLogger(__name__)
 
 MAX_DELIVERIES = 3
 
+REDIS_ERRORS = Counter("codinglemons_worker_redis_errors", "Redis commands that failed")
+
+
+class _CountingRedis(Redis):
+    """A Redis client that counts each command that fails, but not the BUSYGROUP that ensure_group expects."""
+
+    def execute_command(self, *args, **options):
+        try:
+            return super().execute_command(*args, **options)
+        except RedisError as e:
+            if not str(e).startswith("BUSYGROUP"):
+                REDIS_ERRORS.inc()
+            raise
+
 
 class RedisTransport:
     def __init__(self, config: RedisConfig):
         self.config = config
-        self.client = Redis(
+        self.client = _CountingRedis(
             host=config.host,
             port=config.port,
             username=config.username or None,
@@ -144,19 +162,20 @@ class RedisTransport:
         requests, rejected = [], []
         for stream_id, fields in entries:
             body = fields.get("body", "")
-            if stream_id in exhausted:
-                job_id = self._extract_job_id(body)
-                logger.error("[%s] Retries exhausted: delivery %d (stream_id=%s)",
-                             job_id or "unknown", exhausted[stream_id], stream_id)
-                rejected.append(RejectedEntry(stream_id=stream_id, job_id=job_id, error="retries exhausted"))
-                continue
             try:
-                requests.append(parse_job_message(body=body, stream_id=stream_id))
+                job = parse_job_message(body=body, stream_id=stream_id)
             except (KeyError, ValueError, TypeError) as e:
                 job_id = self._extract_job_id(body)
-                logger.error("Malformed entry (stream_id=%s, job_id=%s): %s",
-                             stream_id, job_id or "unknown", e)
+                logger.error("[%s] Malformed entry (stream_id=%s): %s", job_id or "unknown", stream_id, e)
                 rejected.append(RejectedEntry(stream_id=stream_id, job_id=job_id, error=f"malformed job: {e}"))
+                continue
+            if stream_id in exhausted:
+                logger.error("[%s] Retries exhausted: delivery %d (stream_id=%s)",
+                             job.job_id, exhausted[stream_id], stream_id)
+                rejected.append(RejectedEntry(stream_id=stream_id, job_id=job.job_id, error="retries exhausted",
+                                              language=job.language, task=job.task))
+                continue
+            requests.append(job)
         return requests, rejected
 
     @staticmethod
@@ -166,9 +185,14 @@ class RedisTransport:
         except Exception:
             return None
 
+    def backlog(self) -> Tuple[int, int]:
+        """The submission stream's length, every entry not yet acked, and its group's pending-list size."""
+        return (self.client.xlen(self.config.stream_key),
+                self.client.xpending(self.config.stream_key, self.config.consumer_group)["pending"])
+
     # ---- in-flight keep-alive ----------------------------------------------
 
-    def touch(self, stream_id: str) -> None:
+    def touch(self, stream_id: str, job_id: str = "") -> None:
         """
         Reset an in-flight entry's idle clock (XCLAIM min_idle=0 back to self,
         JUSTID). Keeps a legitimately long job from looking abandoned. Best
@@ -183,7 +207,7 @@ class RedisTransport:
                 message_ids=[stream_id], justid=True,
             )
         except Exception as e:
-            logger.warning("touch(%s) failed: %s", stream_id, e)
+            logger.warning("[%s] touch(%s) failed: %s", job_id or "unknown", stream_id, e)
 
     # ---- liveness -----------------------------------------------------------
 
@@ -201,13 +225,13 @@ class RedisTransport:
     def ack(self, stream_id: str, job_id: str = "") -> None:
         """XACK (drop from PEL) + XDEL (free the entry body). Skipping it => redelivery."""
         if not stream_id:
-            logger.warning("No stream_id for job_id=%s — cannot ack", job_id or "unknown")
+            logger.warning("[%s] No stream_id — cannot ack", job_id or "unknown")
             return
         try:
             self.client.xack(self.config.stream_key, self.config.consumer_group, stream_id)
             self.client.xdel(self.config.stream_key, stream_id)
         except Exception as e:
-            logger.error("ack failed (job_id=%s, stream_id=%s): %s", job_id or "unknown", stream_id, e)
+            logger.error("[%s] ack failed (stream_id=%s): %s", job_id or "unknown", stream_id, e)
 
     # ---- publish result -----------------------------------------------------
 

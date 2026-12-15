@@ -11,6 +11,7 @@ class CLanguage(CppLanguage):
     static, and the run jail holds nothing but the workspace.
     """
     oom_error_markers = ()   # malloc returns NULL; C has no runtime out-of-memory message
+    error_name_pattern = None   # no exceptions: a crash is its signal
 
     @property
     def name(self) -> str:

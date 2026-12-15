@@ -74,13 +74,13 @@ class JailCgroup:
             with open(os.path.join(d, "cgroup.procs"), "w") as f:
                 f.write(str(os.getpid()))
 
+    # Both raise if the file can't be read: a reading of 0 would let the jail run unwatched.
     def memory_bytes(self) -> int:
-        value = self._read("memory", "memory.usage_in_bytes")
-        return int(value) if value and value.isdigit() else 0
+        return int(self._read("memory", "memory.usage_in_bytes"))
 
     def cpu_time_ms(self) -> int:
-        value = self._read("cpuacct", "cpuacct.usage")     # ns
-        return int(value) // 1_000_000 if value and value.isdigit() else 0
+        """gVisor's CPU count. It decides only whether nsjail's rlimit_cpu acted (sandbox.py)."""
+        return int(self._read("cpuacct", "cpuacct.usage")) // 1_000_000     # ns
 
     def kill(self, spare: Optional[int] = None) -> None:
         """
@@ -105,12 +105,9 @@ class JailCgroup:
             except OSError as e:
                 logger.warning("Could not remove cgroup %s: %s", d, e)   # require() sweeps it next start
 
-    def _read(self, controller: str, filename: str) -> Optional[str]:
-        try:
-            with open(os.path.join(self.dirs[controller], filename)) as f:
-                return f.read().strip()
-        except OSError:
-            return None
+    def _read(self, controller: str, filename: str) -> str:
+        with open(os.path.join(self.dirs[controller], filename)) as f:
+            return f.read()
 
     def _write(self, controller: str, filename: str, value: str) -> None:
         with open(os.path.join(self.dirs[controller], filename), "w") as f:

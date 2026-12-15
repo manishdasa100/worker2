@@ -14,19 +14,22 @@ policy kill shows up as Runtime Error "forbidden syscall". The same checks run f
 Python (ctypes) and from a static C binary making raw syscalls.
 
 No language runs submitted code at compile time (py_compile, javac, gcc, g++ and Go's
-compile and link execute nothing they are given). So the compile phase's kernel surface
-is checked by the executor's containment self-test and read back through `ready`, and
-its filesystem by running the probe in the executor's own compile jail, inside the
-same container.
+compile and link execute nothing they are given; g++ evaluates constexpr code itself,
+making no system call for it). So the compile phase's kernel surface is checked by the
+executor's containment self-test and read back through `ready`, and its filesystem by
+running the probe in the executor's own compile jail, inside the same container. Its
+time limit is checked with a C++ file that takes far longer than COMPILE_TIMEOUT.
 """
 import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from config import ExecutionConfig
 from tests.executor_harness import ExecutorContainer
 from tests.test_executor import C_DRIVER, CPP_DRIVER, Verdicts, job, python_job
 
@@ -135,7 +138,7 @@ FORBIDDEN = [
 
 
 # The same checks in C, through raw syscall(2), plus filesystem escapes. A driver
-# that prints "check=outcome ..." (outcome "ok", the errno's name or a listing).
+# whose answer is "check=outcome ..." (outcome "ok", the errno's name or a listing).
 C_PROBE = r"""#define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -186,6 +189,7 @@ static void ls(const char* name, const char* path) {
 #define CLONE_NEWUSER_ 0x10000000L
 #define THREAD_FLAGS (0x100L | 0x800L | 0x10000L)
 int main(void) {
+  if (!freopen("/stats/answer.txt", "w", stdout)) return 1;   /* every printf is the answer */
   CHECK("thread", thread());
   CHECK("os_fork", spawned(fork()));
   CHECK("fork", spawned(syscall(57)));
@@ -248,12 +252,17 @@ def outcomes(line):
 def compile_phase(code):
     """
     Run `python3 -c code` in the executor's compile jail, with Python's toolchain and
-    the default compile memory limit; the sandbox's result as a dict.
+    the default compile memory limit; the sandbox's result as a dict. Its time limit
+    is not under test, so the wall clock stands in for the host clock.
     """
     script = (
-        "import asyncio, json, sys\n"
+        "import asyncio, json, sys, time\n"
         "from config import load_config\nfrom languages import get_language\nfrom sandbox import NsjailSandbox, workspace\n"
+        "class WallClock:\n"
+        "    async def read_ns(self):\n"
+        "        return time.monotonic_ns()\n"
         "sandbox = NsjailSandbox(load_config(None).sandbox, 65536)\n"
+        "sandbox.clock = WallClock()\n"
         "async def main():\n"
         "    with workspace() as code_dir:\n"
         "        return await sandbox.compile(['/usr/bin/python3', '-c', sys.argv[1]], code_dir,"
@@ -383,7 +392,7 @@ PYTHON_RUN_FS = {**JAIL_FS, "root": "code,dev,etc,lib64,stats,tmp,usr", "usr": "
                  "write_code": "EROFS", "tmp_4gb_file": "EFBIG"}
 
 LS_DRIVER = r"""#include <dirent.h>
-#include <iostream>
+#include <fstream>
 #include <set>
 #include <string>
 std::string ls(const char* path) {
@@ -396,8 +405,8 @@ std::string ls(const char* path) {
   for (const auto& n : names) out += (out.empty() ? "" : ",") + n;
   return out;
 }
-int main() { std::cout << "root=" << ls("/") << " dev=" << ls("/dev") << " etc=" << ls("/etc")
-                       << " usr=" << ls("/usr") << " proc=" << ls("/proc") << std::endl; }
+int main() { std::ofstream("/stats/answer.txt") << "root=" << ls("/") << " dev=" << ls("/dev") << " etc=" << ls("/etc")
+                                             << " usr=" << ls("/usr") << " proc=" << ls("/proc") << '\n'; }
 """
 
 # Lists the workspace and /tmp, then leaves a file in /tmp for whoever runs next.
@@ -413,10 +422,10 @@ def ls(path):
 
 
 def run_code(job_kwargs):
-    """The answer line of each test case of a RUN_CODE job."""
+    """The answer of each test case of a RUN_CODE job, stripped."""
     response = executor.run_job(**job_kwargs)
     report = response["report"]
-    return [tc["actual_output"] for tc in report["test_results"]]
+    return [tc["actual_output"].strip() for tc in report["test_results"]]
 
 
 class TestRunPhaseFilesystem(Verdicts):
@@ -470,6 +479,30 @@ class TestCompilePhaseFilesystem(Verdicts):
         driver = "char big[100 << 20] = {1};\nint main() { return big[12345]; }\n"
         report = self.verdict(executor.run_job(**job("cpp", "", driver)), "CE")
         self.assertIn("No space left on device", report["compile_error"])
+
+
+# A compile of about half an hour, at a flat 19 MB: each of 800 nested instantiations runs
+# its own constexpr loop, under GCC's cap of 2^25 operations for one evaluation, for
+# about 2 s. Its values stay small, since GCC keeps every distinct integer it computes.
+COMPILE_BOMB = ("constexpr int spin(int seed) {\n    int s = seed;\n"
+                "    for (int i = 0; i < 1000; i++)\n"
+                "        for (int j = 0; j < 1000; j++) s = (s + (i ^ j)) & 1023;\n    return s;\n}\n"
+                "template <int N> struct Bomb { static constexpr int v = (spin(N) + Bomb<N - 1>::v) & 1023; };\n"
+                "template <> struct Bomb<0> { static constexpr int v = 0; };\n"
+                "static_assert(Bomb<800>::v != 1024);\nint f() { return 42; }\n")
+
+
+class TestCompilePhaseLimits(Verdicts):
+    def test_a_compile_far_past_its_time_limit_times_out_within_the_phase_bound(self):
+        # The executor runs with the default COMPILE_TIMEOUT, not a short one as ticket 30
+        # asked: an executor with a short one would first run a self-test of its own, which
+        # takes longer than the time saved, and its smoke compiles (up to 5.4 s) need room.
+        started = time.monotonic()
+        report = self.verdict(executor.run_job(**job("cpp", COMPILE_BOMB, CPP_DRIVER)), "CE")
+        elapsed = time.monotonic() - started
+        self.assertEqual(report["compile_error"], "Compilation timed out")
+        # The whole job, so the compile phase too, within the phase's wall budget.
+        self.assertLess(elapsed, 2 * ExecutionConfig.compile_timeout + 1)
 
 
 class TestNothingSurvivesAJob(unittest.TestCase):

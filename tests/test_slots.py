@@ -1,7 +1,11 @@
 """
-Seam A: two slots' executors, each pinned to its own core with its own jail uid,
-as in production (core 0 stays with the consumer).
-    .venv/bin/python -m unittest tests.test_slots -v   (needs Docker and 3 cores; see executor_harness)
+Seam A: two slots' executors, each pinned to its own CPU (SLOT_CPUS, default 1,2)
+with its own jail uid, as a second slot would run in production.
+    .venv/bin/python -m unittest tests.test_slots -v   (needs Docker and those CPUs; see executor_harness)
+
+A worker runs one slot by default (ADR-0006). This test decides whether it may run
+a second: running both slots at once must take at most 1.05 x the wall time of one
+alone. A machine that can't run two fair slots fails it, and that is the point.
 """
 import os
 import sys
@@ -11,12 +15,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from tests.executor_harness import ExecutorContainer
+from tests.executor_harness import SLOT_CPUS, ExecutorContainer
 from tests.test_executor import C_DRIVER, job
 
 SPIN = ("int f(void) { volatile unsigned long s = 0;"
         " for (unsigned long i = 0; i < 4000000000UL; i++) s += i; return 42; }\n")
 TOLERANCE = 0.15
+MAX_SLOWDOWN = 1.05     # ADR-0006: a second slot may cost the first at most 5%
 ROUNDS = 3
 
 
@@ -33,11 +38,15 @@ def timed(executor, job):
 class TestTwoPinnedSlots(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if os.cpu_count() < 3:
-            raise unittest.SkipTest("needs cores 1 and 2 for the slots")
+        cpus = SLOT_CPUS[:2]
+        if len(cpus) < 2 or max(cpus) >= os.cpu_count():
+            problem = f"needs two slot CPUs, has SLOT_CPUS={SLOT_CPUS} on {os.cpu_count()}"
+            if "SLOT_CPUS" in os.environ:       # named for this machine: a skip would read as OK
+                raise AssertionError(problem)
+            raise unittest.SkipTest(problem)
         with ThreadPoolExecutor(2) as pool:      # each start runs a 1–2 minute self-test
-            starting = [pool.submit(ExecutorContainer(cpu=slot, docker_args=("-e", f"JAIL_UID={61000 + slot}")).__enter__)
-                        for slot in (1, 2)]
+            starting = [pool.submit(ExecutorContainer(cpu=cpu, docker_args=("-e", f"JAIL_UID={61001 + i}")).__enter__)
+                        for i, cpu in enumerate(cpus)]
             cls.executors = []
             for future in starting:
                 if future.exception() is None:
@@ -61,7 +70,7 @@ class TestTwoPinnedSlots(unittest.TestCase):
             pair_wall += max(wall for _, wall in both)
 
         # Sharing one core, each would take about twice as long.
-        self.assertLess(pair_wall, 1.5 * solo_wall, (solo_wall, pair_wall))
+        self.assertLessEqual(pair_wall, MAX_SLOWDOWN * solo_wall, (solo_wall, pair_wall))
         self.assertLessEqual(abs(runtimes[0] - runtimes[1]), TOLERANCE * max(runtimes), runtimes)
 
 
