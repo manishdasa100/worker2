@@ -4,12 +4,13 @@ least 3x above it. Re-run after any toolchain, gVisor or base-image upgrade:
 
     .venv/bin/python tools/measure_compiles.py
 
-Compiles each language's smoke program (selftest.py) and each calibration reference
-in tests/test_executor.py (every language's ACC solution, and the C++ loop) RUNS
-times, through the executor's own compile phase (judge._compile). It reads the host
-clock around the whole phase, so each reading also holds the executor's own work
-and an empty jail's cost for every step: a little high, the safe way. Runs in the
-executor image as tools/measure_backstops.py does. Needs Docker.
+Compiles each language's smoke program (selftest.py), each calibration reference in
+tests/test_executor.py (every language's ACC solution, and the C++ loop), and the load
+test's C++ program, whose driver includes <bits/stdc++.h>. Each compiles RUNS times,
+through the executor's own compile phase (judge._compile). It reads the host clock
+around the whole phase, so each reading also holds the executor's own work and an
+empty jail's cost for every step: a little high, the safe way. Runs in the executor
+image as tools/measure_backstops.py does. Needs Docker.
 """
 import asyncio
 import json
@@ -24,12 +25,15 @@ PROGRAMS = "programs.json"
 
 def programs() -> list:
     sys.path.insert(0, ROOT)
+    from load_test import PROGRAMS as LOAD_TEST_PROGRAMS
     from selftest import SMOKE_PROGRAMS
     from tests.test_executor import CPP_DRIVER, MATRIX, ONE_SECOND_LOOP
     return ([(f"smoke {language}", language, *code) for language, code in SMOKE_PROGRAMS.items()]
             + [(f"reference {language}", language, solutions["ACC"], driver)
                for language, (driver, solutions) in MATRIX.items()]
-            + [("reference cpp loop", "cpp", ONE_SECOND_LOOP, CPP_DRIVER)])
+            + [("reference cpp loop", "cpp", ONE_SECOND_LOOP, CPP_DRIVER),
+               # Last: a compile that times out ends the script, and this is the likeliest to.
+               ("bits/stdc++.h cpp", "cpp", *LOAD_TEST_PROGRAMS["cpp"])])
 
 
 async def in_container() -> None:
