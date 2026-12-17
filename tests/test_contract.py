@@ -2,6 +2,7 @@
 Fast, sandbox-free checks of the backend wire contract (parse in, payload out).
     python3 -m unittest tests.test_contract -v   (from the worker2 dir)
 """
+import asyncio
 import base64
 import json
 import os
@@ -10,6 +11,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from calibrate import Calibrator
 from config import WorkerConfig
 from judge import Judge
 from languages import get_language
@@ -121,6 +123,30 @@ class TestOutboundPayload(unittest.TestCase):
                         "runtime_ms", "memory_mb", "reason", "time_ms"})
                     self.assertEqual((published["reason"], published["stderr"]), (reason, stderr.strip()))
                     self.assertEqual(report["runtime_error"], runtime_error)
+
+    def test_calibration_reports_the_drivers_and_the_judged_time_and_no_mix_of_them(self):
+        judge = Judge(WorkerConfig())
+        # Two test cases, (runtime_ms, driver_ms, time_ms) per run: the driver timed only the first.
+        timings = [(r, r, r + 90) for r in (9, 7, 8, 9, 9)] + [(t, None, t) for t in (40, 30, 35, 50, 45)]
+        results = iter([SandboxResult(stdout="", stderr="", nsjail_log="", exit_code=0, time_limit_hit=None,
+                                      oom_killed=False, runtime_ms=runtime, signal=None, peak_memory_mb=3,
+                                      wall_ms=200, driver_ms=driver, time_ms=judged, answer="1\n")
+                        for runtime, driver, judged in timings])
+
+        async def run(**_):
+            return next(results)
+        judge.sandbox.run = run
+        request = parse_job_message(json.dumps({
+            "jobId": "j1", "language": "python", "userCode": "", "driverCode": "", "task": "CALIBRATE",
+            "testCases": [{"input": "", "expectedOutput": "1"}] * 2}))
+        report = json.loads(asyncio.run(Calibrator(judge).run(
+            request, get_language("python"), [], "", 30000, 1024, None)).to_json())
+        for case in report["calibration"]["testcases"]:
+            self.assertEqual(set(case), {"index", "verified", "samples", "time_ms_stats", "memory_mb_stats"})
+            for sample in case["samples"]:
+                self.assertEqual(set(sample), {"run", "driver_ms", "wall_ms", "time_ms", "memory_mb"})
+        self.assertEqual(report["runtime_ms"], 30)   # the slowest test case's fastest run
+        self.assertEqual(report["calibration"]["recommendation"]["reference_time_ms"], 97)
 
 
 if __name__ == "__main__":

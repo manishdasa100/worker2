@@ -43,7 +43,9 @@ before, apart from the additive fields, the `worker_type` rename, the removed
   fail), `CALIBRATE` (measure a reference solution to derive a problem's limits).
   CALIBRATE's time fields are judged time (`reference_time_ms`,
   `slow_code_time_ms`, each sample's `time_ms`); `../worker`'s `reference_cpu_ms`,
-  `slow_code_cpu_ms`, `cpu_ms` and `cpu_ms_stats` are gone.
+  `slow_code_cpu_ms`, `cpu_ms` and `cpu_ms_stats` are gone. So are the samples'
+  `runtime_ms` and `runtime_ms_stats`, which repeated `driver_ms` or `time_ms`;
+  the report's own `runtime_ms` stays.
 
 ## Architecture
 

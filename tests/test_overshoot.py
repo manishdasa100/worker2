@@ -93,7 +93,7 @@ class TestOvershoot(unittest.TestCase):
 
     def test_calibration_has_no_overshoot_and_runs_each_sample_once(self):
         judge = scripted_judge([1001])
-        entries, failure = asyncio.run(Calibrator(judge)._measure_solution(
+        entries, failure, _ = asyncio.run(Calibrator(judge)._measure_solution(
             "j", "reference", get_language("python"), [], "", [{"input": ""}], 1, 1000, 64, None))
         self.assertEqual(judge.sandbox.overshoots, [0])
         self.assertEqual(failure.status, TLE)

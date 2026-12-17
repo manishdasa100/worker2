@@ -955,6 +955,7 @@ class TestCalibrate(Verdicts):
             for sample in case["samples"]:
                 self.assertTrue({"time_ms", "wall_ms"} <= set(sample), sample)
                 self.assertNotIn("cpu_ms", sample)      # gVisor's count: decides nothing
+                self.assertNotIn("runtime_ms", sample)  # only ever repeated driver_ms or time_ms
         return calibration["recommendation"]
 
     def test_every_language_recommends_limits_and_names_its_toolchain(self):
