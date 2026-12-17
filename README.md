@@ -3,8 +3,8 @@
 Executes untrusted user submissions for a LeetCode-style judge and returns
 verdicts. A clean rebuild of `../worker` that keeps the proven execution core
 and closes its security gaps. Same Redis streams, payloads and heartbeat key as
-before, apart from the additive fields, the `worker_type` rename and CALIBRATE's
-time fields below.
+before, apart from the additive fields, the `worker_type` rename, the removed
+`error_message` and CALIBRATE's time fields below.
 
 ## Contract (the backend depends on it)
 
@@ -27,6 +27,7 @@ time fields below.
   `forbidden syscall`, `cpu time limit exceeded`, `wall time limit exceeded`,
   `no answer written`, `answer limit exceeded`, ...). `actual_output` is the
   answer as written, possibly several lines; `std_output` is everything printed.
+  `../worker`'s `error_message` is gone: `reason` and `stderr` carry it.
 - **Results**: XADD'd to `stream:execution-results`. Entry field `body` = JSON
   `{job_id, status: COMPLETED|FAILED, worker_type: "GVISOR_WORKER",
   execution_report: <JSON string, COMPLETED only>, error?: <string, FAILED only>}`.

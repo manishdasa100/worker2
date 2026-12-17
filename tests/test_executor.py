@@ -591,7 +591,7 @@ class TestPythonVerdicts(Verdicts):
         report = self.verdict(executor.run_job(**spin), "TLE")
         outcome = report["failed_testcase"]
         self.assertEqual(outcome["reason"], "cpu time limit exceeded")
-        self.assertIsNone(outcome["error_message"])
+        self.assertNotIn("error_message", outcome)
         self.assertGreater(outcome["time_ms"], 660, outcome["time_ms"])
         self.assertLessEqual(outcome["time_ms"], 760, outcome["time_ms"])
         self.assertEqual(report["runtime_ms"], outcome["time_ms"])

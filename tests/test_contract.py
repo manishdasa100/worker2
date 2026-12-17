@@ -10,8 +10,12 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from config import WorkerConfig
+from judge import Judge
+from languages import get_language
 from models import (ExecutionReport, TestCaseResult, TestStatus, parse_job_message, result_payload,
                     safe_base64_decode)
+from sandbox import SandboxResult
 
 
 def b64(s): return base64.b64encode(s.encode()).decode()
@@ -93,6 +97,30 @@ class TestOutboundPayload(unittest.TestCase):
         outcomes = json.loads(report.to_json())["test_results"]
         self.assertEqual([(t["time_ms"], t["reason"]) for t in outcomes],
                          [(12, None), (1003, "cpu time limit exceeded")])
+
+    def test_a_crash_is_told_once_per_test_outcome_and_in_full_in_runtime_error(self):
+        judge = Judge(WorkerConfig())
+        trace = "Traceback (most recent call last):\nIndexError: list index out of range"
+        for exit_code, signal, stderr, reason, runtime_error in (
+                (1, None, trace + "\n", "exit code 1: IndexError", f"Runtime error (exit code 1)\n{trace}"),
+                (3, None, "", "exit code 3", "Runtime error (exit code 3)"),
+                (139, 11, "", "signal SIGSEGV", "Process killed by SIGSEGV (Segmentation fault)"),
+                (159, 31, "", "forbidden syscall", "Process killed by SIGSYS (forbidden syscall)")):
+            crash = SandboxResult(stdout="", stderr=stderr, nsjail_log="", exit_code=exit_code, time_limit_hit=None,
+                                  oom_killed=False, runtime_ms=5, signal=signal)
+            outcome = judge._evaluate_test_case(0, crash, "1", "2", get_language("python"))
+            for task in ("RUN_CODE", "SUBMIT_CODE"):
+                with self.subTest(reason=reason, task=task):
+                    request = parse_job_message(json.dumps({
+                        "jobId": "j1", "language": "python", "userCode": "", "driverCode": "", "task": task,
+                        "testCases": [{"input": "1", "expectedOutput": "2"}]}))
+                    report = json.loads(judge._build_report(request, [outcome]).to_json())
+                    published = report["failed_testcase"] or report["test_results"][0]
+                    self.assertEqual(set(published), {
+                        "index", "status", "input_data", "expected_output", "actual_output", "std_output", "stderr",
+                        "runtime_ms", "memory_mb", "reason", "time_ms"})
+                    self.assertEqual((published["reason"], published["stderr"]), (reason, stderr.strip()))
+                    self.assertEqual(report["runtime_error"], runtime_error)
 
 
 if __name__ == "__main__":

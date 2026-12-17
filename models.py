@@ -2,7 +2,7 @@
 Wire models + (de)serialization.
 
 The payloads here are a FIXED CONTRACT with the backend. They match worker1's
-except for the spec's additive changes and the worker_type rename:
+except for the spec's contract changes (additive, plus a rename and removed fields):
 
   Inbound (submission stream entry `body` field, JSON):
     {"jobId", "language", "userCode"(b64), "driverCode"(b64), "task",
@@ -91,9 +91,11 @@ class TestCaseResult:
     stderr: str = ""
     runtime_ms: int = 0
     memory_mb: int = 0
-    error_message: Optional[str] = None
     reason: Optional[str] = None           # Error or limit that failed it: "exit code 1", ...; None for a plain mismatch
     time_ms: int = 0                       # The judged time: the host clock over the jail, less an empty jail's
+    # Not published: a Runtime Error's text for the report's runtime_error. Without an
+    # annotation it is no dataclass field, so asdict leaves it out.
+    crash_text = None
 
 
 @dataclass
