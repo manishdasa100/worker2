@@ -57,7 +57,7 @@ class Calibrator:
             "testcases": [],
         }
 
-        entries, failure = await self._measure_solution(
+        entries, failure, runtime_ms = await self._measure_solution(
             job_id, "reference", lang, command, code_dir,
             request.test_cases, runs, time_limit_ms, memory_limit, request.checker)
         calibration["testcases"] = entries
@@ -79,7 +79,7 @@ class Calibrator:
             execution_id=job_id, language=request.language, task=request.task,
             status_code=status_code, status_msg=status_msg, runtime_error=runtime_error,
             internal_error=internal_error, total_testcases=total, total_correct=len(verified),
-            runtime_ms=max((e["runtime_ms_stats"]["min"] for e in verified), default=0),
+            runtime_ms=runtime_ms,
             memory_mb=max((e["memory_mb_stats"]["max"] for e in verified), default=0),
             failed_testcase=failure, calibration=calibration)
         rec = calibration.get("recommendation")
@@ -90,12 +90,16 @@ class Calibrator:
 
     async def _measure_solution(self, job_id, label, lang, command, code_dir,
                                 test_cases, runs, time_limit_ms, memory_limit, checker):
+        """The test cases' entries, the failed outcome that stopped them if any, and the report's
+        runtime_ms: the slowest verified test case's fastest run."""
         entries = []
+        runtime_ms = 0
         for i, test_case in enumerate(test_cases):
             input_data = test_case.get("input", "")
             expected = test_case.get("expectedOutput", "").rstrip()
             entry = {"index": i, "verified": False, "samples": []}
             entries.append(entry)
+            runtimes = []
             logger.info("[%s] Calibrating %s test case %d/%d (%d runs)",
                         job_id, label, i + 1, len(test_cases), runs)
             for run_no in range(1, runs + 1):
@@ -104,16 +108,17 @@ class Calibrator:
                                             time_limit_ms=time_limit_ms, memory_limit=memory_limit)
                 tc = self.judge._evaluate_test_case(i, sr, input_data, expected, lang,
                                                     checker)
-                entry["samples"].append({"run": run_no, "runtime_ms": sr.runtime_ms, "driver_ms": sr.driver_ms,
-                                         "wall_ms": sr.wall_ms, "time_ms": sr.time_ms,
-                                         "memory_mb": sr.peak_memory_mb})
+                runtimes.append(sr.runtime_ms)
+                entry["samples"].append({"run": run_no, "driver_ms": sr.driver_ms, "wall_ms": sr.wall_ms,
+                                         "time_ms": sr.time_ms, "memory_mb": sr.peak_memory_mb})
                 if tc.status != TestStatus.PASSED:
-                    return entries, tc
+                    return entries, tc, runtime_ms
             entry["verified"] = True
-            for metric in ("runtime_ms", "time_ms", "memory_mb"):
+            runtime_ms = max(runtime_ms, min(runtimes))
+            for metric in ("time_ms", "memory_mb"):
                 values = [s[metric] for s in entry["samples"]]
                 entry[f"{metric}_stats"] = {"min": min(values), "median": statistics.median(values), "max": max(values)}
-        return entries, None
+        return entries, None, runtime_ms
 
     async def _recommend_limits(self, request, lang, code_dir, verified_entries, memory_limit, runs):
         cfg = self.config.execution
@@ -190,9 +195,9 @@ class Calibrator:
                 rec["notes"].append(f"{label}Code failed to compile: {(outcome.error_message or '')[:200]}")
                 return None
             cmd = lang.run_command(mem_cap_mb)
-            entries, _ = await self._measure_solution(request.job_id, label, lang, cmd, adv_dir,
-                                                       request.test_cases, runs, time_cap_ms, mem_cap_mb,
-                                                       request.checker)
+            entries, _, _ = await self._measure_solution(request.job_id, label, lang, cmd, adv_dir,
+                                                          request.test_cases, runs, time_cap_ms, mem_cap_mb,
+                                                          request.checker)
             return entries
         finally:
             shutil.rmtree(adv_dir, ignore_errors=True)

@@ -26,7 +26,7 @@ CASES = [{"input": "3 4", "expectedOutput": "7"}, {"input": "10 -2", "expectedOu
 # Today's report shape: the backend parses exactly these fields.
 REPORT_FIELDS = {"execution_id", "language", "task", "status_code", "status_msg", "total_testcases",
                  "total_correct", "runtime_ms", "memory_mb", "test_results", "failed_testcase",
-                 "compile_error", "runtime_error", "internal_error", "calibration", "created_at"}
+                 "compile_error", "runtime_error", "calibration", "created_at"}
 OUTPUT_CAP = 262144     # MAX_OUTPUT_BYTES default
 # CPU a runtime burns before its own clock starts (JVM startup under systrap). The
 # self-test takes an empty jail's share off every reading; the runtime's stays.
@@ -591,7 +591,7 @@ class TestPythonVerdicts(Verdicts):
         report = self.verdict(executor.run_job(**spin), "TLE")
         outcome = report["failed_testcase"]
         self.assertEqual(outcome["reason"], "cpu time limit exceeded")
-        self.assertIsNone(outcome["error_message"])
+        self.assertNotIn("error_message", outcome)
         self.assertGreater(outcome["time_ms"], 660, outcome["time_ms"])
         self.assertLessEqual(outcome["time_ms"], 760, outcome["time_ms"])
         self.assertEqual(report["runtime_ms"], outcome["time_ms"])
@@ -955,6 +955,7 @@ class TestCalibrate(Verdicts):
             for sample in case["samples"]:
                 self.assertTrue({"time_ms", "wall_ms"} <= set(sample), sample)
                 self.assertNotIn("cpu_ms", sample)      # gVisor's count: decides nothing
+                self.assertNotIn("runtime_ms", sample)  # only ever repeated driver_ms or time_ms
         return calibration["recommendation"]
 
     def test_every_language_recommends_limits_and_names_its_toolchain(self):

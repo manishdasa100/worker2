@@ -3,8 +3,8 @@
 Executes untrusted user submissions for a LeetCode-style judge and returns
 verdicts. A clean rebuild of `../worker` that keeps the proven execution core
 and closes its security gaps. Same Redis streams, payloads and heartbeat key as
-before, apart from the additive fields, the `worker_type` rename and CALIBRATE's
-time fields below.
+before, apart from the additive fields, the `worker_type` rename, the removed
+`error_message` and `internal_error`, and CALIBRATE's time fields below.
 
 ## Contract (the backend depends on it)
 
@@ -27,11 +27,14 @@ time fields below.
   `forbidden syscall`, `cpu time limit exceeded`, `wall time limit exceeded`,
   `no answer written`, `answer limit exceeded`, ...). `actual_output` is the
   answer as written, possibly several lines; `std_output` is everything printed.
+  `../worker`'s `error_message` is gone: `reason` and `stderr` carry it.
 - **Results**: XADD'd to `stream:execution-results`. Entry field `body` = JSON
   `{job_id, status: COMPLETED|FAILED, worker_type: "GVISOR_WORKER",
   execution_report: <JSON string, COMPLETED only>, error?: <string, FAILED only>}`.
   `worker_type` was `NSJAIL_WORKER`; the backend must accept the new value
-  before this worker publishes to production.
+  before this worker publishes to production. The report has no
+  `internal_error`: an internal error (`IE`) or an unsupported language (`UL`)
+  is published `FAILED`, with the text in `error`, as in `../worker`.
 - **Liveness**: key `executor:nsjail:heartbeat` (SET+EX, existence-gated). The
   backend only enqueues while it exists. Shared by all workers; never deleted.
   Refreshed only while at least one slot's executor reports ready.
@@ -42,7 +45,9 @@ time fields below.
   fail), `CALIBRATE` (measure a reference solution to derive a problem's limits).
   CALIBRATE's time fields are judged time (`reference_time_ms`,
   `slow_code_time_ms`, each sample's `time_ms`); `../worker`'s `reference_cpu_ms`,
-  `slow_code_cpu_ms`, `cpu_ms` and `cpu_ms_stats` are gone.
+  `slow_code_cpu_ms`, `cpu_ms` and `cpu_ms_stats` are gone. So are the samples'
+  `runtime_ms` and `runtime_ms_stats`, which repeated `driver_ms` or `time_ms`;
+  the report's own `runtime_ms` stays.
 
 ## Architecture
 

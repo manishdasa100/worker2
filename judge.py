@@ -346,9 +346,8 @@ class Judge:
             logger.error("Jail failed to execute (exit=%d) stderr=%r log=%r", sandbox_result.exit_code,
                          partial_stderr, sandbox_result.nsjail_log)
             return TestCaseResult(index, TestStatus.ERROR, input_data, expected_output,
-                                  stderr=partial_stderr, error_message="Sandbox failed to execute",
-                                  reason="jail failed to execute", runtime_ms=sandbox_result.runtime_ms,
-                                  time_ms=sandbox_result.time_ms)
+                                  stderr=partial_stderr, reason="jail failed to execute",
+                                  runtime_ms=sandbox_result.runtime_ms, time_ms=sandbox_result.time_ms)
 
         if sandbox_result.exit_code != 0:
             stderr = sandbox_result.stderr.strip() if sandbox_result.stderr else ""
@@ -356,19 +355,20 @@ class Judge:
                 names = {9: "SIGKILL", 11: "SIGSEGV (Segmentation fault)",
                          6: "SIGABRT", 8: "SIGFPE (Floating point exception)",
                          31: "SIGSYS (forbidden syscall)"}
-                error_msg = f"Process killed by {names.get(sandbox_result.signal, f'Signal {sandbox_result.signal}')}"
+                crash_text = f"Process killed by {names.get(sandbox_result.signal, f'Signal {sandbox_result.signal}')}"
                 reason = ("forbidden syscall" if sandbox_result.signal == signal.SIGSYS
                           else f"signal {signal_name(sandbox_result.signal)}")
             else:
-                error_msg = f"Runtime error (exit code {sandbox_result.exit_code})" + (f"\n{stderr}" if stderr else "")
+                crash_text = f"Runtime error (exit code {sandbox_result.exit_code})" + (f"\n{stderr}" if stderr else "")
                 reason = f"exit code {sandbox_result.exit_code}"
             # Only stderr: debug output and the answer can't fake a name.
             name = error_name(sandbox_result.stderr or "", lang)
             if name and sandbox_result.signal != signal.SIGSYS:
                 reason += f": {name}"
-            return TestCaseResult(index, TestStatus.RUNTIME_ERROR, input_data, expected_output,
-                                  std_output=sandbox_result.stdout, stderr=stderr, error_message=error_msg,
-                                  reason=reason, **measured)
+            tc = TestCaseResult(index, TestStatus.RUNTIME_ERROR, input_data, expected_output,
+                                std_output=sandbox_result.stdout, stderr=stderr, reason=reason, **measured)
+            tc.crash_text = crash_text
+            return tc
 
         # Only now the answer (ADR-0005): everything printed is debug output.
         if sandbox_result.answer is None:
@@ -387,9 +387,9 @@ class Judge:
 
     def _resolve_status(self, tc: TestCaseResult):
         if tc.status == TestStatus.ERROR:
-            return (StatusCode.INTERNAL_ERROR, "Internal Error", None, tc.error_message)
+            return (StatusCode.INTERNAL_ERROR, "Internal Error", None, "Sandbox failed to execute")
         if tc.status == TestStatus.RUNTIME_ERROR:
-            return (StatusCode.RUNTIME_ERROR, "Runtime Error", tc.error_message, None)
+            return (StatusCode.RUNTIME_ERROR, "Runtime Error", tc.crash_text, None)
         if tc.status == TestStatus.TIMEOUT:
             return (StatusCode.TIME_LIMIT_EXCEEDED, "Time Limit Exceeded", None, None)
         if tc.status == TestStatus.MEMORY_EXCEED:
