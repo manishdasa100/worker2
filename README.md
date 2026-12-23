@@ -4,7 +4,7 @@ Executes untrusted user submissions for a LeetCode-style judge and returns
 verdicts. A clean rebuild of `../worker` that keeps the proven execution core
 and closes its security gaps. Same Redis streams, payloads and heartbeat key as
 before, apart from the additive fields, the `worker_type` rename, the removed
-`error_message` and CALIBRATE's time fields below.
+`error_message` and `internal_error`, and CALIBRATE's time fields below.
 
 ## Contract (the backend depends on it)
 
@@ -32,7 +32,9 @@ before, apart from the additive fields, the `worker_type` rename, the removed
   `{job_id, status: COMPLETED|FAILED, worker_type: "GVISOR_WORKER",
   execution_report: <JSON string, COMPLETED only>, error?: <string, FAILED only>}`.
   `worker_type` was `NSJAIL_WORKER`; the backend must accept the new value
-  before this worker publishes to production.
+  before this worker publishes to production. The report has no
+  `internal_error`: an internal error (`IE`) or an unsupported language (`UL`)
+  is published `FAILED`, with the text in `error`, as in `../worker`.
 - **Liveness**: key `executor:nsjail:heartbeat` (SET+EX, existence-gated). The
   backend only enqueues while it exists. Shared by all workers; never deleted.
   Refreshed only while at least one slot's executor reports ready.

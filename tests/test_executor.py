@@ -26,7 +26,7 @@ CASES = [{"input": "3 4", "expectedOutput": "7"}, {"input": "10 -2", "expectedOu
 # Today's report shape: the backend parses exactly these fields.
 REPORT_FIELDS = {"execution_id", "language", "task", "status_code", "status_msg", "total_testcases",
                  "total_correct", "runtime_ms", "memory_mb", "test_results", "failed_testcase",
-                 "compile_error", "runtime_error", "internal_error", "calibration", "created_at"}
+                 "compile_error", "runtime_error", "calibration", "created_at"}
 OUTPUT_CAP = 262144     # MAX_OUTPUT_BYTES default
 # CPU a runtime burns before its own clock starts (JVM startup under systrap). The
 # self-test takes an empty jail's share off every reading; the runtime's stays.

@@ -114,7 +114,7 @@ class ExecutionReport:
     failed_testcase: Optional[Dict[str, str]] = None      # SUBMIT_CODE only
     compile_error: Optional[str] = None
     runtime_error: Optional[str] = None
-    internal_error: Optional[str] = None
+    internal_error: Optional[str] = None    # Not published: an internal error is FAILED, with this as its error
     calibration: Optional[Dict] = None     # CALIBRATE only
     created_at: float = field(default_factory=time.time)
     # Not published: the executor sends it beside the report, for the consumer's compile
